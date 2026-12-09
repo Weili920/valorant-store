@@ -236,13 +236,17 @@ std::wstring Page(const std::wstring& body, const wchar_t* accent = L"#ff4655") 
   .card img, .noimg { width: 100%; height: 96px; object-fit: contain; }
   .name { margin-top: 10px; font-size: 14px; font-weight: 600; }
   .vp { margin-top: 4px; color: #c9b177; font-size: 13px; }
+  .center { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            font-size: 20px; font-weight: 600; color: #e8e8e8;
+            padding-left: 1.2em; }  /* mirrors .dots so the word itself sits dead center */
+  .dots { display: inline-block; width: 1.2em; }  /* fixed width: the text doesn't shift as dots grow */
 </style></head><body>)HTML" +
          body + L"</body></html>";
 }
 
 std::wstring LoadingPage() {
   return Page(
-      L"<h1>載入中<span id=\"d\">.</span></h1><p>正在跟 Riot 要你的每日商店，稍等一下。</p>"
+      L"<div class=\"center\">載入中<span class=\"dots\" id=\"d\">.</span></div>"
       L"<script>let n=1;setInterval(()=>{n=n%3+1;"
       L"document.getElementById('d').textContent='.'.repeat(n)},400)</script>");
 }
@@ -354,7 +358,7 @@ View FetchStore(const std::wstring& access, const std::wstring& idToken) {
   if (names && names.Size() > 0 && names.GetAt(0).ValueType() == JsonValueType::Object) {
     JsonObject me = names.GetAt(0).GetObject();
     std::wstring gameName = Str(me, L"GameName"), tag = Str(me, L"TagLine");
-    if (!gameName.empty()) title = tag.empty() ? gameName : gameName + L"#" + tag;
+    if (!gameName.empty()) title = L"Valorant 每日商店 - " + (tag.empty() ? gameName : gameName + L"#" + tag);
   }
   return {StorePage(items), title, true};
 }
