@@ -12,6 +12,8 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -49,6 +51,14 @@ HWND g_hwnd = nullptr;
 ComPtr<ICoreWebView2Controller> g_controller;
 ComPtr<ICoreWebView2> g_webview;
 bool g_started = false;
+bool g_fitPending = false;  // the page being shown will report its height; fit the window to it
+
+// What the worker hands back to the UI thread.
+struct View {
+  std::wstring html;
+  std::wstring title;  // new window title; empty keeps the current one
+  bool fit = false;
+};
 
 // ---------- strings ----------
 std::wstring Wide(std::string_view s) {
@@ -122,6 +132,12 @@ JsonObject Parse(const std::string& body) {
   JsonObject o{nullptr};
   if (!body.empty() && !JsonObject::TryParse(winrt::to_hstring(body), o)) o = nullptr;
   return o;
+}
+
+JsonArray ParseArr(const std::string& body) {
+  JsonArray a{nullptr};
+  if (!body.empty() && !JsonArray::TryParse(winrt::to_hstring(body), a)) a = nullptr;
+  return a;
 }
 
 JsonObject Obj(const JsonObject& o, const wchar_t* k) {
@@ -225,7 +241,10 @@ std::wstring Page(const std::wstring& body, const wchar_t* accent = L"#ff4655") 
 }
 
 std::wstring LoadingPage() {
-  return Page(L"<h1>讀取商店中…</h1><p>正在跟 Riot 要你的每日商店，稍等一下。</p>");
+  return Page(
+      L"<h1>載入中<span id=\"d\">.</span></h1><p>正在跟 Riot 要你的每日商店，稍等一下。</p>"
+      L"<script>let n=1;setInterval(()=>{n=n%3+1;"
+      L"document.getElementById('d').textContent='.'.repeat(n)},400)</script>");
 }
 
 std::wstring FailPage(const std::wstring& msg) {
@@ -247,7 +266,10 @@ std::wstring StorePage(const std::vector<Item>& items) {
     cards += L"<div class=\"name\">" + Esc(it.name) + L"</div>";
     cards += L"<div class=\"vp\">" + (it.vp >= 0 ? Commas(it.vp) + L" VP" : L"") + L"</div></div>";
   }
-  return Page(L"<div class=\"grid\">" + cards + L"</div>");
+  // Card images have a fixed CSS height, so the layout is final here: report it for FitHeight.
+  return Page(L"<div class=\"grid\">" + cards + L"</div>"
+              L"<script>chrome.webview.postMessage("
+              L"String(Math.ceil(document.body.getBoundingClientRect().height)))</script>");
 }
 
 // ---------- store ----------
@@ -261,12 +283,12 @@ long long Vp(const JsonObject& cost) {
   return -1;
 }
 
-std::wstring FetchStoreHtml(const std::wstring& access, const std::wstring& idToken) {
+View FetchStore(const std::wstring& access, const std::wstring& idToken) {
   const std::wstring relogin = L"登入資料讀不到，請重新登入一次。";
   size_t d1 = access.find(L'.'), d2 = access.find(L'.', d1 + 1);
-  if (d1 == std::wstring::npos || d2 == std::wstring::npos) return FailPage(relogin);
+  if (d1 == std::wstring::npos || d2 == std::wstring::npos) return {FailPage(relogin)};
   const std::wstring puuid = Str(Parse(B64UrlDecode(Utf8(access.substr(d1 + 1, d2 - d1 - 1)))), L"sub");
-  if (puuid.empty()) return FailPage(relogin);
+  if (puuid.empty()) return {FailPage(relogin)};
 
   Http http;
   const std::wstring auth = L"Authorization: Bearer " + access + L"\r\nContent-Type: application/json\r\n";
@@ -283,7 +305,7 @@ std::wstring FetchStoreHtml(const std::wstring& access, const std::wstring& idTo
   const std::wstring ent = Str(Parse(entF.get().body), L"entitlements_token");
   std::wstring region = Str(Obj(Parse(geoF.get().body), L"affinities"), L"live");
   std::wstring ver = Str(Obj(Parse(verF.get().body), L"data"), L"riotClientVersion");
-  if (ent.empty()) return FailPage(relogin);
+  if (ent.empty()) return {FailPage(relogin)};
   if (region.empty()) region = L"ap";
   if (ver.empty()) ver = kFallbackVersion;
   const std::wstring shard = (region == L"latam" || region == L"br") ? L"na" : region;
@@ -291,9 +313,14 @@ std::wstring FetchStoreHtml(const std::wstring& access, const std::wstring& idTo
   const std::wstring pd = auth + L"X-Riot-Entitlements-JWT: " + ent +
                           L"\r\nX-Riot-ClientPlatform: " + kClientPlatform +
                           L"\r\nX-Riot-ClientVersion: " + ver + L"\r\n";
-  Resp store = http.Send(L"POST", L"pd." + shard + L".a.pvp.net", L"/store/v3/storefront/" + puuid, pd, "{}");
+  const std::wstring pdHost = L"pd." + shard + L".a.pvp.net";
+  // Riot ID for the window title, alongside the store call.
+  auto nameF = std::async(std::launch::async, [&] {
+    return http.Send(L"PUT", pdHost, L"/name-service/v2/players", pd, "[\"" + Utf8(puuid) + "\"]");
+  });
+  Resp store = http.Send(L"POST", pdHost, L"/store/v3/storefront/" + puuid, pd, "{}");
   JsonArray offers = Arr(Obj(Parse(store.body), L"SkinsPanelLayout"), L"SingleItemStoreOffers");
-  if (store.status != 200 || !offers) return FailPage(L"商店暫時查不到，請稍後再試。");
+  if (store.status != 200 || !offers) return {FailPage(L"商店暫時查不到，請稍後再試。")};
 
   std::vector<Item> items;
   for (const auto& v : offers) {
@@ -321,15 +348,41 @@ std::wstring FetchStoreHtml(const std::wstring& access, const std::wstring& idTo
     items[i].icon = Str(data, L"displayIcon");
     if (items[i].name.empty()) items[i].name = L"未知造型";
   }
-  return StorePage(items);
+
+  std::wstring title;
+  JsonArray names = ParseArr(nameF.get().body);
+  if (names && names.Size() > 0 && names.GetAt(0).ValueType() == JsonValueType::Object) {
+    JsonObject me = names.GetAt(0).GetObject();
+    std::wstring gameName = Str(me, L"GameName"), tag = Str(me, L"TagLine");
+    if (!gameName.empty()) title = tag.empty() ? gameName : gameName + L"#" + tag;
+  }
+  return {StorePage(items), title, true};
 }
 
 // ---------- UI ----------
 void Fatal(const wchar_t* msg) { MessageBoxW(g_hwnd, msg, L"Valorant 每日商店", MB_ICONERROR); }
 
-void PostShow(std::wstring html) {
-  auto* p = new std::wstring(std::move(html));
+void PostShow(View v) {
+  auto* p = new View(std::move(v));
   if (!PostMessageW(g_hwnd, WM_APP_SHOW, 0, reinterpret_cast<LPARAM>(p))) delete p;
+}
+
+// Resize the window so its client area is exactly `cssPx` CSS pixels tall (keeps width and top).
+void FitHeight(int cssPx) {
+  if (cssPx <= 0 || !g_controller || IsZoomed(g_hwnd)) return;
+  const UINT dpi = GetDpiForWindow(g_hwnd);
+  double scale = dpi / 96.0, zoom = 1.0;
+  ComPtr<ICoreWebView2Controller3> c3;
+  if (SUCCEEDED(g_controller.As(&c3))) c3->get_RasterizationScale(&scale);
+  g_controller->get_ZoomFactor(&zoom);
+  RECT want{0, 0, 0, (LONG)std::ceil(cssPx * scale * zoom)};
+  AdjustWindowRectExForDpi(&want, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+  RECT cur;
+  GetWindowRect(g_hwnd, &cur);
+  MONITORINFO mi{sizeof mi};
+  GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+  const LONG h = std::min<LONG>(want.bottom - want.top, mi.rcWork.bottom - cur.top);
+  SetWindowPos(g_hwnd, nullptr, 0, 0, cur.right - cur.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // Riot hands the tokens back in the redirect URL's fragment; take them from there (no cookie
@@ -343,16 +396,16 @@ bool TryStart(const std::wstring& url) {
   std::wstring access = Param(frag, L"access_token"), idToken = Param(frag, L"id_token");
   if (access.empty()) return false;
   g_started = true;
-  PostShow(LoadingPage());
+  PostShow({LoadingPage()});
   std::thread([access = std::move(access), idToken = std::move(idToken)] {
     winrt::init_apartment();
-    std::wstring html;
+    View v;
     try {
-      html = FetchStoreHtml(access, idToken);
+      v = FetchStore(access, idToken);
     } catch (...) {
-      html = FailPage(L"發生錯誤。");
+      v = {FailPage(L"發生錯誤。")};
     }
-    PostShow(std::move(html));
+    PostShow(std::move(v));
   }).detach();
   return true;
 }
@@ -399,6 +452,20 @@ HRESULT OnController(HRESULT hr, ICoreWebView2Controller* ctl) {
           })
           .Get(),
       &t);
+  // The store page posts its content height once; only that page is trusted to resize us.
+  g_webview->add_WebMessageReceived(
+      Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+          [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a) -> HRESULT {
+            LPWSTR raw = nullptr;
+            if (g_fitPending && SUCCEEDED(a->TryGetWebMessageAsString(&raw)) && raw) {
+              g_fitPending = false;
+              FitHeight(_wtoi(raw));
+            }
+            CoTaskMemFree(raw);
+            return S_OK;
+          })
+          .Get(),
+      &t);
   g_webview->Navigate(kAuthorizeUrl);
   return S_OK;
 }
@@ -429,8 +496,10 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     case WM_APP_SHOW: {
-      std::unique_ptr<std::wstring> html(reinterpret_cast<std::wstring*>(l));
-      if (g_webview) g_webview->NavigateToString(html->c_str());
+      std::unique_ptr<View> v(reinterpret_cast<View*>(l));
+      if (!v->title.empty()) SetWindowTextW(h, v->title.c_str());
+      g_fitPending = v->fit;
+      if (g_webview) g_webview->NavigateToString(v->html.c_str());
       return 0;
     }
     case WM_DESTROY:
