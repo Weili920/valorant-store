@@ -1,0 +1,2 @@
+// Icon ID 1: the first icon group is what Explorer shows for the exe; main.cpp loads it for the window.
+1 ICON "app.ico"

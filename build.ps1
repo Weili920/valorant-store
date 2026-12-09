@@ -39,7 +39,8 @@ $loader = "$wv2\build\native\x64\WebView2LoaderStatic.lib"
 # /O1 + /GL + /OPT:REF,ICF for size; /MT so users need no VC++ redistributable.
 $cflags = "/nologo /utf-8 /std:c++20 /EHsc /permissive- /W3 /O1 /GL /Gy /MT /DUNICODE /D_UNICODE"
 $libs = "user32.lib gdi32.lib ole32.lib shell32.lib advapi32.lib version.lib winhttp.lib dwmapi.lib windowsapp.lib"
-$cmd = "cl $cflags /I`"$inc`" src\main.cpp /Fo:out\ /Fe:out\valorant-store.exe " +
+$cmd = "rc /nologo /fo out\app.res res\app.rc && " +
+       "cl $cflags /I`"$inc`" src\main.cpp out\app.res /Fo:out\ /Fe:out\valorant-store.exe " +
        "/link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:EMBED `"$loader`" $libs"
 cmd /c "`"$vcvars`" >nul && $cmd"
 if ($LASTEXITCODE -ne 0) { Write-Host "Build failed ($LASTEXITCODE)"; exit 1 }

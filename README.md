@@ -47,6 +47,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 The script downloads the WebView2 SDK from nuget.org into `third_party\` the first time, then
 builds `out\valorant-store.exe`.
 
+The icon is `res/app.ico`. To redraw it, edit and run `py tools/make_icon.py` (needs Pillow).
+
 ## Disclaimer
 
 This project is not affiliated with or endorsed by Riot Games. VALORANT is a trademark of Riot
