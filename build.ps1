@@ -45,5 +45,14 @@ $cmd = "rc /nologo /fo out\app.res res\app.rc && " +
 cmd /c "`"$vcvars`" >nul && $cmd"
 if ($LASTEXITCODE -ne 0) { Write-Host "Build failed ($LASTEXITCODE)"; exit 1 }
 
+# Release zip holding one ValorantStore folder: unzipped, that folder is where the app keeps its
+# data (data\ next to the exe), so deleting it removes the app completely.
+$pkg = "out\pkg\ValorantStore"
+Remove-Item out\pkg -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+Copy-Item out\valorant-store.exe $pkg
+Compress-Archive -Path $pkg -DestinationPath out\ValorantStore.zip -Force
+Remove-Item out\pkg -Recurse -Force
+
 $size = [math]::Round((Get-Item out\valorant-store.exe).Length / 1KB)
-Write-Host "`nDone -> out\valorant-store.exe ($size KB)"
+Write-Host "`nDone -> out\valorant-store.exe ($size KB), out\ValorantStore.zip"

@@ -5,6 +5,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <winhttp.h>
 #include <wrl.h>
@@ -419,12 +420,45 @@ bool g_settled = false;          // every account has had its first answer
 bool g_showingLoading = false;
 unsigned g_pageSeq = 0;  // id of the page on screen; its height report must carry it
 
+// Everything the app keeps (WebView2 profiles with the login sessions, accounts.txt) lives in
+// `data` next to the exe, so deleting the app's folder removes it all.
 std::wstring DataDir() {
+  static const std::wstring dir = [] {
+    std::wstring exe(32768, L'\0');
+    exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
+    return exe.substr(0, exe.find_last_of(L'\\')) + L"\\data";
+  }();
+  return dir;
+}
+
+// Run straight from inside a zip, Explorer copies the exe to a temp folder that gets cleaned up.
+bool InTempDir() {
+  wchar_t tmp[MAX_PATH + 1], full[32768];
+  if (!GetTempPathW(MAX_PATH + 1, tmp)) return false;
+  const DWORD n = GetLongPathNameW(tmp, full, 32768);  // TEMP may be in 8.3 form
+  return n > 0 && n < 32768 && _wcsnicmp(DataDir().c_str(), full, n) == 0;
+}
+
+// Makes the data folder; on first run it takes over the data of versions that kept it in
+// %LOCALAPPDATA%\ValorantStore, logins included. False if the folder can't be made.
+bool PrepareDataDir() {
+  const std::wstring dir = DataDir();
+  if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+  if (!CreateDirectoryW(dir.c_str(), nullptr)) return false;
   PWSTR base = nullptr;
-  std::wstring dir;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) dir = base;
+  std::wstring old;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) old = std::wstring(base) + L"\\ValorantStore";
   CoTaskMemFree(base);
-  return dir + L"\\ValorantStore";  // WebView2 profiles (login sessions) and accounts.txt
+  if (old.empty() || GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+  // Move its contents (works across drives); both lists end in a double null.
+  const std::wstring from = old + L"\\*" + L'\0', to = dir + L'\0';
+  SHFILEOPSTRUCTW op{};
+  op.wFunc = FO_MOVE;
+  op.pFrom = from.c_str();
+  op.pTo = to.c_str();
+  op.fFlags = FOF_NO_UI;
+  if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) RemoveDirectoryW(old.c_str());
+  return true;
 }
 
 std::wstring AccountsFile() { return DataDir() + L"\\accounts.txt"; }
@@ -1033,6 +1067,17 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+  if (InTempDir()) {
+    Fatal(L"Unzip the ValorantStore folder first, then run valorant-store.exe from there. "
+          L"Run from inside the zip, the app can't keep your logins.");
+    return 1;
+  }
+  if (!PrepareDataDir()) {
+    Fatal((L"The app can't save its data in " + DataDir() +
+           L". Move the ValorantStore folder somewhere you can write to, such as Documents.")
+              .c_str());
+    return 1;
+  }
   LoadAccounts();
 
   WNDCLASSEXW wc{sizeof wc};
