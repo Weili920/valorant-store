@@ -1,26 +1,33 @@
 # valorant-store
 
 A tiny Windows app that shows your VALORANT daily store. Log in on Riot's own login page, and
-today's four skins appear with their names, pictures and VP prices.
+today's four skins appear with their names, pictures and VP prices. Add more accounts and see all
+their stores on one page.
 
-- **One ~300 KB exe.** No installer, no runtime to download (it uses the WebView2 that ships
+- **One ~360 KB exe.** No installer, no runtime to download (it uses the WebView2 that ships
   with Windows 11).
 - **Your password never touches this app.** You type it into Riot's real login page.
 - **Nothing is sent anywhere except Riot.** The app talks to Riot's own servers and to the public
   [valorant-api.com](https://valorant-api.com) for skin names and pictures. There is no server
   behind this app.
-- Skin names come in your first preferred language (Windows Settings > Language), or English if
-  valorant-api.com doesn't offer it. Error messages are in Traditional Chinese.
+- The interface is in English. Skin names come in your first preferred language (Windows
+  Settings > Language), or English if valorant-api.com doesn't offer it.
 
 ## Use
 
 1. Download `valorant-store.exe` from [Releases](../../releases) and double-click it.
 2. Log in. Tick "Stay signed in" if you want to skip the password next time.
+3. For another account, click **+ Add account** and log in with it. With two or more accounts,
+   each one gets a row of four skins, all on one page.
+
+- **Remove** next to an account (click it twice) forgets the account and deletes its saved login.
+- If an account's login has expired, it shows **Sign in**; the others still load.
+- On a login page, press Esc to go back to the store page.
 
 Windows SmartScreen may warn about an unknown publisher the first time, because the exe isn't
 signed. Click "More info", then "Run anyway".
 
-To sign out, delete `%LOCALAPPDATA%\ValorantStore`.
+To sign out of everything, delete `%LOCALAPPDATA%\ValorantStore`.
 
 **Requirements:** Windows 10 or 11 (x64) with the
 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
@@ -28,11 +35,15 @@ Windows 11 already has it.
 
 ## How it works
 
-1. Opens Riot's login page (`auth.riotgames.com`) in an embedded WebView2 window.
-2. After you log in, Riot redirects to `playvalorant.com` with an access token in the URL. The app
-   reads the token from that URL and cancels the page load.
-3. It uses the token to call Riot's entitlements, region and storefront endpoints, then looks up
-   each skin on valorant-api.com in your preferred language.
+1. Each account has its own WebView2 profile (its own cookies) in `%LOCALAPPDATA%\ValorantStore`.
+   The list of accounts, with each one's profile name and Riot ID, is in `accounts.txt` there.
+2. For every account, the app opens Riot's login page (`auth.riotgames.com`) in that profile,
+   hidden. If the account is still signed in, Riot redirects straight back; if not, the account
+   shows **Sign in** and the login page appears when you click it.
+3. Riot redirects to `playvalorant.com` with an access token in the URL. The app reads the token
+   from that URL and cancels the page load.
+4. It uses the token to call Riot's entitlements, region and storefront endpoints, then looks up
+   each skin on valorant-api.com in your preferred language. Accounts load in parallel.
 
 All requests go through WinHTTP. The whole app is one file: [`src/main.cpp`](src/main.cpp).
 
