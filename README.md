@@ -9,7 +9,8 @@ today's four skins appear with their names, pictures and VP prices.
 - **Nothing is sent anywhere except Riot.** The app talks to Riot's own servers and to the public
   [valorant-api.com](https://valorant-api.com) for skin names and pictures. There is no server
   behind this app.
-- The interface is in Traditional Chinese.
+- Skin names come in your first preferred language (Windows Settings > Language), or English if
+  valorant-api.com doesn't offer it. Error messages are in Traditional Chinese.
 
 ## Use
 
@@ -31,7 +32,7 @@ Windows 11 already has it.
 2. After you log in, Riot redirects to `playvalorant.com` with an access token in the URL. The app
    reads the token from that URL and cancels the page load.
 3. It uses the token to call Riot's entitlements, region and storefront endpoints, then looks up
-   each skin on valorant-api.com.
+   each skin on valorant-api.com in your preferred language.
 
 All requests go through WinHTTP. The whole app is one file: [`src/main.cpp`](src/main.cpp).
 

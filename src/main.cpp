@@ -11,6 +11,7 @@
 
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.System.UserProfile.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,7 @@ constexpr wchar_t kClientPlatform[] =
     L"IjEwLjAuMTkwNDIuMS4yNTYuNjRiaXQiLCAicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24ifQ==";
 constexpr wchar_t kVpUuid[] = L"85ad13f7-3d1b-5128-9eb2-7cde8abe3cf8";
 constexpr wchar_t kFallbackVersion[] = L"release-10.00-shipping-0-0000000";
+constexpr wchar_t kAppName[] = L"Valorant Daily Store";
 constexpr UINT WM_APP_SHOW = WM_APP + 1;
 constexpr COLORREF kBg = RGB(14, 16, 20);
 
@@ -56,7 +58,6 @@ bool g_fitPending = false;  // the page being shown will report its height; fit 
 // What the worker hands back to the UI thread.
 struct View {
   std::wstring html;
-  std::wstring title;  // new window title; empty keeps the current one
   bool fit = false;
 };
 
@@ -236,6 +237,8 @@ std::wstring Page(const std::wstring& body, const wchar_t* accent = L"#ff4655") 
   .card img, .noimg { width: 100%; height: 96px; object-fit: contain; }
   .name { margin-top: 10px; font-size: 14px; font-weight: 600; }
   .vp { margin-top: 4px; color: #c9b177; font-size: 13px; }
+  .who { margin: 0 4px 14px; font-size: 18px; font-weight: 600; color: #e8e8e8; }
+  .tag { margin-left: 4px; color: #8a909b; font-weight: 400; }
   .center { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
             font-size: 20px; font-weight: 600; color: #e8e8e8;
             padding-left: 1.2em; }  /* mirrors .dots so the word itself sits dead center */
@@ -246,7 +249,7 @@ std::wstring Page(const std::wstring& body, const wchar_t* accent = L"#ff4655") 
 
 std::wstring LoadingPage() {
   return Page(
-      L"<div class=\"center\">載入中<span class=\"dots\" id=\"d\">.</span></div>"
+      L"<div class=\"center\">Loading<span class=\"dots\" id=\"d\">.</span></div>"
       L"<script>let n=1;setInterval(()=>{n=n%3+1;"
       L"document.getElementById('d').textContent='.'.repeat(n)},400)</script>");
 }
@@ -261,7 +264,12 @@ struct Item {
   long long vp = -1;
 };
 
-std::wstring StorePage(const std::vector<Item>& items) {
+// `name`/`tag` make up the Riot ID shown above the cards; empty name leaves the header out.
+std::wstring StorePage(const std::vector<Item>& items, const std::wstring& name, const std::wstring& tag) {
+  std::wstring who;
+  if (!name.empty())
+    who = L"<div class=\"who\">" + Esc(name) +
+          (tag.empty() ? L"" : L"<span class=\"tag\">#" + Esc(tag) + L"</span>") + L"</div>";
   std::wstring cards;
   for (const auto& it : items) {
     cards += L"<div class=\"card\">";
@@ -271,7 +279,7 @@ std::wstring StorePage(const std::vector<Item>& items) {
     cards += L"<div class=\"vp\">" + (it.vp >= 0 ? Commas(it.vp) + L" VP" : L"") + L"</div></div>";
   }
   // Card images have a fixed CSS height, so the layout is final here: report it for FitHeight.
-  return Page(L"<div class=\"grid\">" + cards + L"</div>"
+  return Page(who + L"<div class=\"grid\">" + cards + L"</div>"
               L"<script>chrome.webview.postMessage("
               L"String(Math.ceil(document.body.getBoundingClientRect().height)))</script>");
 }
@@ -285,6 +293,26 @@ long long Vp(const JsonObject& cost) {
   if (cost.HasKey(kVpUuid)) return num(cost.Lookup(kVpUuid));
   if (cost.Size() == 1) return num(cost.First().Current().Value());
   return -1;
+}
+
+// valorant-api.com language for skin names, from the top of the user's preferred languages in
+// Windows Settings (not the display language: that can be English with Chinese preferred).
+// valorant-api.com serves only these; anything else gets English. Call on a WinRT-initialized thread.
+std::wstring SkinLanguage() {
+  std::wstring loc;  // BCP-47, e.g. zh-Hant-TW
+  try {
+    auto langs = winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages();
+    if (langs.Size() > 0) loc = langs.GetAt(0);
+  } catch (...) {
+  }
+  const std::wstring lang = loc.substr(0, loc.find(L'-'));
+  if (lang == L"zh")
+    return loc == L"zh-CN" || loc == L"zh-SG" || loc.find(L"Hans") != std::wstring::npos ? L"zh-CN" : L"zh-TW";
+  if (lang == L"es") return loc == L"es-ES" ? L"es-ES" : L"es-MX";
+  for (const wchar_t* s : {L"ar-AE", L"de-DE", L"fr-FR", L"id-ID", L"it-IT", L"ja-JP", L"ko-KR",
+                           L"pl-PL", L"pt-BR", L"ru-RU", L"th-TH", L"tr-TR", L"vi-VN"})
+    if (lang == std::wstring(s, 2)) return s;
+  return L"en-US";
 }
 
 View FetchStore(const std::wstring& access, const std::wstring& idToken) {
@@ -318,7 +346,7 @@ View FetchStore(const std::wstring& access, const std::wstring& idToken) {
                           L"\r\nX-Riot-ClientPlatform: " + kClientPlatform +
                           L"\r\nX-Riot-ClientVersion: " + ver + L"\r\n";
   const std::wstring pdHost = L"pd." + shard + L".a.pvp.net";
-  // Riot ID for the window title, alongside the store call.
+  // Riot ID for the page header, alongside the store call.
   auto nameF = std::async(std::launch::async, [&] {
     return http.Send(L"PUT", pdHost, L"/name-service/v2/players", pd, "[\"" + Utf8(puuid) + "\"]");
   });
@@ -340,10 +368,11 @@ View FetchStore(const std::wstring& access, const std::wstring& idToken) {
   }
 
   // One small lookup per skin, all at once, instead of the full multi-MB skin list.
+  const std::wstring lang = SkinLanguage();
   std::vector<std::future<Resp>> skins;
   for (const auto& it : items) {
-    skins.push_back(std::async(std::launch::async, [&http, id = it.uuid] {
-      return http.Send(L"GET", L"valorant-api.com", L"/v1/weapons/skinlevels/" + id + L"?language=zh-TW");
+    skins.push_back(std::async(std::launch::async, [&http, &lang, id = it.uuid] {
+      return http.Send(L"GET", L"valorant-api.com", L"/v1/weapons/skinlevels/" + id + L"?language=" + lang);
     }));
   }
   for (size_t i = 0; i < items.size(); ++i) {
@@ -353,18 +382,18 @@ View FetchStore(const std::wstring& access, const std::wstring& idToken) {
     if (items[i].name.empty()) items[i].name = L"未知造型";
   }
 
-  std::wstring title;
+  std::wstring gameName, tag;
   JsonArray names = ParseArr(nameF.get().body);
   if (names && names.Size() > 0 && names.GetAt(0).ValueType() == JsonValueType::Object) {
     JsonObject me = names.GetAt(0).GetObject();
-    std::wstring gameName = Str(me, L"GameName"), tag = Str(me, L"TagLine");
-    if (!gameName.empty()) title = L"Valorant 每日商店 - " + (tag.empty() ? gameName : gameName + L"#" + tag);
+    gameName = Str(me, L"GameName");
+    tag = Str(me, L"TagLine");
   }
-  return {StorePage(items), title, true};
+  return {StorePage(items, gameName, tag), true};
 }
 
 // ---------- UI ----------
-void Fatal(const wchar_t* msg) { MessageBoxW(g_hwnd, msg, L"Valorant 每日商店", MB_ICONERROR); }
+void Fatal(const wchar_t* msg) { MessageBoxW(g_hwnd, msg, kAppName, MB_ICONERROR); }
 
 void PostShow(View v) {
   auto* p = new View(std::move(v));
@@ -501,7 +530,6 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_APP_SHOW: {
       std::unique_ptr<View> v(reinterpret_cast<View*>(l));
-      if (!v->title.empty()) SetWindowTextW(h, v->title.c_str());
       g_fitPending = v->fit;
       if (g_webview) g_webview->NavigateToString(v->html.c_str());
       return 0;
@@ -540,7 +568,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   RegisterClassExW(&wc);
 
   const UINT dpi = GetDpiForSystem();
-  g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Valorant 每日商店", WS_OVERLAPPEDWINDOW,
+  g_hwnd = CreateWindowExW(0, wc.lpszClassName, kAppName, WS_OVERLAPPEDWINDOW,
                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(560, dpi, 96), MulDiv(860, dpi, 96),
                            nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
