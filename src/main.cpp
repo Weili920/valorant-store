@@ -1,5 +1,6 @@
-// valorant-store: show today's VALORANT daily store for one or more Riot accounts. Each account
-// signs in on Riot's own login page in its own WebView2 profile, so its session survives restarts.
+// valorant-store: show today's VALORANT daily store, and the night market when one is on, for one
+// or more Riot accounts. Each account signs in on Riot's own login page in its own WebView2
+// profile, so its session survives restarts.
 // Runs locally against the player's own accounts; tokens never leave this process except to Riot.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -20,11 +21,15 @@
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <cwctype>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "WebView2.h"
@@ -54,8 +59,9 @@ constexpr wchar_t kAppName[] = L"Valorant Daily Store";
 constexpr wchar_t kViewProfile[] = L"view";  // the store page's own profile; never signs in
 constexpr UINT WM_APP_RUN = WM_APP + 1;
 constexpr COLORREF kBg = RGB(14, 16, 20);
-// Client sizes in CSS pixels: one account in two columns, several in one row of four each.
-constexpr int kNarrowW = 544, kWideW = 920, kLoginH = 800;
+// Client sizes in CSS pixels: the loading screen, the sign-in page, and the store page's width
+// (four cards a row).
+constexpr int kLoadW = 460, kLoadH = 400, kLoginW = 544, kLoginH = 800, kPageW = 920;
 
 // ---------- strings ----------
 std::wstring Wide(std::string_view s) {
@@ -155,6 +161,12 @@ std::wstring Str(const JsonObject& o, const wchar_t* k) {
   return v.ValueType() == JsonValueType::String ? std::wstring(v.GetString()) : std::wstring{};
 }
 
+double Num(const JsonObject& o, const wchar_t* k, double fallback = 0) {
+  if (!o || !o.HasKey(k)) return fallback;
+  auto v = o.Lookup(k);
+  return v.ValueType() == JsonValueType::Number ? v.GetNumber() : fallback;
+}
+
 // ---------- HTTP (WinHTTP; Schannel's TLS passes Riot's Cloudflare without tweaks) ----------
 struct Resp {
   DWORD status = 0;
@@ -215,9 +227,69 @@ class Http {
   HINTERNET s_ = nullptr;
 };
 
+// ---------- files ----------
+// Everything the app keeps (WebView2 profiles with the login sessions, and the text files below)
+// lives in `data` next to the exe, so deleting the app's folder removes it all.
+std::wstring DataDir() {
+  static const std::wstring dir = [] {
+    std::wstring exe(32768, L'\0');
+    exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
+    return exe.substr(0, exe.find_last_of(L'\\')) + L"\\data";
+  }();
+  return dir;
+}
+
+using Rows = std::vector<std::vector<std::wstring>>;
+
+// A UTF-8 text file in the data folder as rows of tab-separated fields, blank lines skipped;
+// empty if it's missing. (Win32 file calls rather than iostreams, which would add ~100 KB to the exe.)
+Rows ReadRows(const wchar_t* name) {
+  Rows rows;
+  HANDLE f = CreateFileW((DataDir() + L"\\" + name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return rows;
+  std::string text;
+  char buf[4096];
+  for (DWORD got = 0; ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0;) text.append(buf, got);
+  CloseHandle(f);
+  const std::wstring w = Wide(text);
+  for (size_t at = 0; at < w.size();) {
+    size_t nl = w.find(L'\n', at);
+    if (nl == std::wstring::npos) nl = w.size();
+    std::wstring line = w.substr(at, nl - at);
+    at = nl + 1;
+    if (!line.empty() && line.back() == L'\r') line.pop_back();
+    if (line.empty()) continue;
+    auto& row = rows.emplace_back();
+    for (size_t pos = 0;;) {
+      const size_t end = line.find(L'\t', pos);
+      row.push_back(line.substr(pos, end - pos));
+      if (end == std::wstring::npos) break;
+      pos = end + 1;
+    }
+  }
+  return rows;
+}
+
+void WriteRows(const wchar_t* name, const Rows& rows) {
+  std::wstring text;
+  for (const auto& row : rows) {
+    for (size_t i = 0; i < row.size(); ++i) text += (i ? L"\t" : L"") + row[i];
+    text += L'\n';
+  }
+  const std::string out = Utf8(text);
+  CreateDirectoryW(DataDir().c_str(), nullptr);
+  HANDLE f = CreateFileW((DataDir() + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD wrote = 0;
+  WriteFile(f, out.data(), (DWORD)out.size(), &wrote, nullptr);
+  CloseHandle(f);
+}
+
 // ---------- pages ----------
-// A full page around `body`; `bodyClass` goes on <body>.
-std::wstring Page(const std::wstring& body, const std::wstring& bodyClass = L"") {
+// A full page around `body`.
+std::wstring Page(const std::wstring& body) {
   return LR"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Valorant</title>
 <style>
@@ -226,14 +298,43 @@ std::wstring Page(const std::wstring& body, const std::wstring& bodyClass = L"")
   body { margin: 0; padding: 20px; background: #0e1014; color: #dfe3ea;
          font: 15px/1.5 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif; }
   p { margin: 0 4px 12px; color: #c3c9d4; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .wide .grid { grid-template-columns: repeat(4, 1fr); }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
   .card { background: #1e2128; border: 1px solid #2c3038; border-radius: 12px;
           padding: 14px; display: flex; flex-direction: column; }
   .card img, .noimg { width: 100%; height: 96px; object-fit: contain; }
   .name { margin-top: 10px; font-size: 14px; font-weight: 600; }
-  .vp { margin-top: 4px; color: #c9b177; font-size: 13px; }
+  /* price row at the card's bottom, level across a row however the names wrap; rarity dot on its right */
+  .bottom { margin-top: auto; padding-top: 6px; display: flex; align-items: center; justify-content: space-between; }
+  .vp { color: #c9b177; font-size: 13px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
   section + section { margin-top: 24px; }
+  /* night market: six cards a row, each face down until clicked */
+  .nm { margin-top: 18px; }
+  .nm-head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 10px; }
+  .nm-title { font-size: 13px; font-weight: 700; letter-spacing: .08em; color: #e8e8e8; }
+  .nm-ends { font-size: 12px; color: #8a909b; }
+  .nm .grid { grid-template-columns: repeat(6, 1fr); }
+  .nm .card { padding: 12px; }
+  .nm .card img, .nm .noimg { height: 80px; }
+  .nm .name { font-size: 13px; }
+  .was { margin-top: auto; padding-top: 6px; display: flex; align-items: center; gap: 6px;
+         font-size: 12px; line-height: 1.3; }
+  .was s { color: #6b717c; }
+  .off { font-size: 11px; font-weight: 600; color: #9aa0aa; background: #2a2e36; border-radius: 4px; padding: 0 5px; }
+  .was + .bottom { margin-top: 2px; padding-top: 0; }
+  /* both faces share one grid cell, so it's as tall as the face-up card: turning one never moves the layout */
+  .flip { display: grid; perspective: 900px; cursor: pointer; }
+  .flip.open { cursor: default; }
+  .face { grid-area: 1 / 1; backface-visibility: hidden; transition: transform .55s ease; }
+  .front { transform: rotateY(180deg); }
+  .open .front { transform: none; }
+  .open .back { transform: rotateY(-180deg); }
+  /* face down: nothing about the skin, except its rarity's color on hover */
+  .back { display: flex; align-items: center; justify-content: center; border-radius: 12px;
+          background: #181b21; border: 1px solid #2c3038; color: #50555f;
+          font-size: 11px; font-weight: 700; letter-spacing: .18em;
+          transition: transform .55s ease, border-color .15s, color .15s; }
+  .flip:not(.open):hover .back { border-color: var(--tier, #8a909b); color: var(--tier, #8a909b); }
   .head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 12px; }
   .who { font-size: 18px; font-weight: 600; color: #e8e8e8; }
   .tag { margin-left: 4px; color: #8a909b; font-weight: 400; }
@@ -247,8 +348,8 @@ std::wstring Page(const std::wstring& body, const std::wstring& bodyClass = L"")
             font-size: 20px; font-weight: 600; color: #e8e8e8;
             padding-left: 1.2em; }  /* mirrors .dots so the word itself sits dead center */
   .dots { display: inline-block; width: 1.2em; }  /* fixed width: the text doesn't shift as dots grow */
-</style></head><body class=")HTML" +
-         bodyClass + L"\">" + body + L"</body></html>";
+</style></head><body>)HTML" +
+         body + L"</body></html>";
 }
 
 std::wstring LoadingPage() {
@@ -260,18 +361,29 @@ std::wstring LoadingPage() {
 
 struct Item {
   std::wstring uuid, name, icon;
+  std::wstring tier;  // rarity color, "#rrggbb"; empty if unknown
   long long vp = -1;
 };
 
+// A night market card. `vp` is the discounted price.
+struct NightOffer : Item {
+  std::wstring id;      // BonusOfferID: new for every night market, so it keys "revealed"
+  long long base = -1;  // price before the discount
+  int off = 0;          // discount, percent
+};
+
+// A card's picture and name, then `extra`, then its price row with the rarity dot.
+std::wstring CardInside(const Item& it, const std::wstring& extra = L"") {
+  std::wstring h = it.icon.empty() ? L"<div class=\"noimg\"></div>" : L"<img src=\"" + Esc(it.icon) + L"\" alt=\"\">";
+  h += L"<div class=\"name\">" + Esc(it.name) + L"</div>" + extra;
+  h += L"<div class=\"bottom\"><span class=\"vp\">" + (it.vp >= 0 ? Commas(it.vp) + L" VP" : L"") + L"</span>";
+  if (!it.tier.empty()) h += L"<span class=\"dot\" style=\"background:" + it.tier + L"\"></span>";
+  return h + L"</div>";
+}
+
 std::wstring Cards(const std::vector<Item>& items) {
   std::wstring cards;
-  for (const auto& it : items) {
-    cards += L"<div class=\"card\">";
-    cards += it.icon.empty() ? L"<div class=\"noimg\"></div>"
-                             : L"<img src=\"" + Esc(it.icon) + L"\" alt=\"\">";
-    cards += L"<div class=\"name\">" + Esc(it.name) + L"</div>";
-    cards += L"<div class=\"vp\">" + (it.vp >= 0 ? Commas(it.vp) + L" VP" : L"") + L"</div></div>";
-  }
+  for (const auto& it : items) cards += L"<div class=\"card\">" + CardInside(it) + L"</div>";
   return L"<div class=\"grid\">" + cards + L"</div>";
 }
 
@@ -284,6 +396,82 @@ long long Vp(const JsonObject& cost) {
   if (cost.HasKey(kVpUuid)) return num(cost.Lookup(kVpUuid));
   if (cost.Size() == 1) return num(cost.First().Current().Value());
   return -1;
+}
+
+// The skin a storefront offer sells, and its VP price.
+Item OfferItem(const JsonObject& o) {
+  Item it;
+  JsonArray rewards = Arr(o, L"Rewards");
+  if (rewards && rewards.Size() > 0 && rewards.GetAt(0).ValueType() == JsonValueType::Object)
+    it.uuid = Str(rewards.GetAt(0).GetObject(), L"ItemID");
+  if (it.uuid.empty()) it.uuid = Str(o, L"OfferID");
+  it.vp = Vp(Obj(o, L"Cost"));
+  return it;
+}
+
+std::wstring Lower(std::wstring s) {
+  for (auto& c : s) c = std::towlower(c);
+  return s;
+}
+
+// Skin level uuid (lowercase) -> rarity color "#rrggbb".
+using TierMap = std::unordered_map<std::wstring, std::wstring>;
+
+TierMap TiersFrom(const Rows& rows) {  // tiers.txt past its version line
+  TierMap m;
+  for (size_t i = 1; i < rows.size(); ++i)
+    if (rows[i].size() == 2) m[rows[i][0]] = rows[i][1];
+  return m;
+}
+
+// valorant-api.com keeps rarity on the skin, not on the skin level the store sells, so this takes
+// the full skin list (~0.5 MB gzipped), once per game version `ver`. tiers.txt keeps the result:
+// the version, then one "level uuid<TAB>color" per line. Safe to call from several threads.
+std::shared_ptr<const TierMap> Tiers(const Http& http, const std::wstring& ver) {
+  static std::mutex mu;
+  static std::shared_ptr<const TierMap> kept;
+  static std::wstring keptVer;
+  std::lock_guard lock(mu);
+  if (kept && keptVer == ver) return kept;
+  const Rows rows = ReadRows(L"tiers.txt");
+  const bool haveFile = !rows.empty() && !rows[0].empty();
+  if (haveFile && (rows[0][0] == ver || ver == kFallbackVersion)) {
+    kept = std::make_shared<const TierMap>(TiersFrom(rows));
+    keptVer = ver;
+    return kept;
+  }
+
+  auto skinsF = std::async(std::launch::async, [&] { return http.Send(L"GET", L"valorant-api.com", L"/v1/weapons/skins"); });
+  std::unordered_map<std::wstring, std::wstring> colors;  // content tier uuid -> color
+  if (JsonArray tiers = Arr(Parse(http.Send(L"GET", L"valorant-api.com", L"/v1/contenttiers").body), L"data")) {
+    for (const auto& v : tiers) {
+      if (v.ValueType() != JsonValueType::Object) continue;
+      const std::wstring hex = Str(v.GetObject(), L"highlightColor").substr(0, 6);  // RRGGBBAA
+      if (hex.size() == 6 && std::all_of(hex.begin(), hex.end(), [](wchar_t ch) { return std::iswxdigit(ch) != 0; }))
+        colors[Str(v.GetObject(), L"uuid")] = L"#" + Lower(hex);
+    }
+  }
+  TierMap m;
+  if (JsonArray skins = Arr(Parse(skinsF.get().body), L"data")) {
+    for (const auto& v : skins) {
+      if (v.ValueType() != JsonValueType::Object) continue;
+      JsonObject skin = v.GetObject();
+      auto c = colors.find(Str(skin, L"contentTierUuid"));
+      if (c == colors.end()) continue;
+      if (JsonArray levels = Arr(skin, L"levels"))
+        for (const auto& l : levels)
+          if (l.ValueType() == JsonValueType::Object) m[Lower(Str(l.GetObject(), L"uuid"))] = c->second;
+    }
+  }
+  if (m.empty()) {  // couldn't fetch: an older list beats none, and the next load tries again
+    return std::make_shared<const TierMap>(haveFile ? TiersFrom(rows) : TierMap{});
+  }
+  Rows out{{ver}};
+  for (const auto& [level, color] : m) out.push_back({level, color});
+  WriteRows(L"tiers.txt", out);
+  kept = std::make_shared<const TierMap>(std::move(m));
+  keptVer = ver;
+  return kept;
 }
 
 // valorant-api.com language for skin names, from the top of the user's preferred languages in
@@ -311,6 +499,8 @@ struct Result {
   std::wstring error;  // empty on success
   std::wstring puuid, name, tag;
   std::vector<Item> items;
+  std::vector<NightOffer> night;  // empty when there's no night market
+  std::time_t nightEnd = 0;
 };
 
 Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
@@ -348,39 +538,56 @@ Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
   auto nameF = std::async(std::launch::async, [&] {
     return http.Send(L"PUT", pdHost, L"/name-service/v2/players", pd, "[\"" + Utf8(puuid) + "\"]");
   });
+  // Rarity colors (usually from tiers.txt) alongside too.
+  auto tiersF = std::async(std::launch::async, [&] { return Tiers(http, ver); });
   Resp store = http.Send(L"POST", pdHost, L"/store/v3/storefront/" + puuid, pd, "{}");
-  JsonArray offers = Arr(Obj(Parse(store.body), L"SkinsPanelLayout"), L"SingleItemStoreOffers");
+  const JsonObject front = Parse(store.body);
+  JsonArray offers = Arr(Obj(front, L"SkinsPanelLayout"), L"SingleItemStoreOffers");
   if (store.status != 200 || !offers) return {L"The store isn't available right now. Try again later."};
 
-  std::vector<Item> items;
-  for (const auto& v : offers) {
-    if (v.ValueType() != JsonValueType::Object) continue;
-    JsonObject o = v.GetObject();
-    Item it;
-    JsonArray rewards = Arr(o, L"Rewards");
-    if (rewards && rewards.Size() > 0 && rewards.GetAt(0).ValueType() == JsonValueType::Object)
-      it.uuid = Str(rewards.GetAt(0).GetObject(), L"ItemID");
-    if (it.uuid.empty()) it.uuid = Str(o, L"OfferID");
-    it.vp = Vp(Obj(o, L"Cost"));
-    items.push_back(std::move(it));
+  Result r;
+  for (const auto& v : offers)
+    if (v.ValueType() == JsonValueType::Object) r.items.push_back(OfferItem(v.GetObject()));
+  // The night market, when one is on: its offers wrap a regular one with the discount.
+  const JsonObject bonus = Obj(front, L"BonusStore");
+  if (JsonArray deals = Arr(bonus, L"BonusStoreOffers")) {
+    for (const auto& v : deals) {
+      if (v.ValueType() != JsonValueType::Object) continue;
+      JsonObject o = v.GetObject();
+      NightOffer n;
+      static_cast<Item&>(n) = OfferItem(Obj(o, L"Offer"));
+      n.base = n.vp;
+      n.vp = Vp(Obj(o, L"DiscountCosts"));
+      n.off = (int)std::lround(Num(o, L"DiscountPercent"));
+      n.id = Str(o, L"BonusOfferID");
+      if (n.id.empty()) n.id = n.uuid;
+      r.night.push_back(std::move(n));
+    }
   }
+  if (!r.night.empty())
+    r.nightEnd = std::time(nullptr) + (std::time_t)Num(bonus, L"BonusStoreRemainingDurationInSeconds");
 
-  // One small lookup per skin, all at once, instead of the full multi-MB skin list.
+  // Names and pictures: one small lookup per skin, all at once.
+  std::vector<Item*> all;
+  for (auto& it : r.items) all.push_back(&it);
+  for (auto& n : r.night) all.push_back(&n);
   const std::wstring lang = SkinLanguage();
   std::vector<std::future<Resp>> skins;
-  for (const auto& it : items) {
-    skins.push_back(std::async(std::launch::async, [&http, &lang, id = it.uuid] {
+  for (const Item* it : all) {
+    skins.push_back(std::async(std::launch::async, [&http, &lang, id = it->uuid] {
       return http.Send(L"GET", L"valorant-api.com", L"/v1/weapons/skinlevels/" + id + L"?language=" + lang);
     }));
   }
-  for (size_t i = 0; i < items.size(); ++i) {
+  const auto tiers = tiersF.get();
+  for (size_t i = 0; i < all.size(); ++i) {
     JsonObject data = Obj(Parse(skins[i].get().body), L"data");
-    items[i].name = Str(data, L"displayName");
-    items[i].icon = Str(data, L"displayIcon");
-    if (items[i].name.empty()) items[i].name = L"Unknown skin";
+    all[i]->name = Str(data, L"displayName");
+    all[i]->icon = Str(data, L"displayIcon");
+    if (all[i]->name.empty()) all[i]->name = L"Unknown skin";
+    auto t = tiers->find(Lower(all[i]->uuid));
+    if (t != tiers->end()) all[i]->tier = t->second;
   }
 
-  Result r;
   r.puuid = puuid;
   JsonArray names = ParseArr(nameF.get().body);
   if (names && names.Size() > 0 && names.GetAt(0).ValueType() == JsonValueType::Object) {
@@ -388,7 +595,6 @@ Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
     r.name = Str(me, L"GameName");
     r.tag = Str(me, L"TagLine");
   }
-  r.items = std::move(items);
   return r;
 }
 
@@ -402,6 +608,8 @@ struct Account {
   State state = State::Loading;
   std::wstring error;             // when Failed
   std::vector<Item> items;        // when Ready
+  std::vector<NightOffer> night;  // when Ready and a night market is on
+  std::time_t nightEnd = 0;
   // Riot's sign-in page in this profile: open while waiting for tokens, hidden unless signing in.
   ComPtr<ICoreWebView2Controller> auth;
   unsigned authSeq = 0;    // bumped per attempt; callbacks from an older attempt are ignored
@@ -419,17 +627,6 @@ bool g_loginOpening = false;     // a sign-in page is being created to go on scr
 bool g_settled = false;          // every account has had its first answer
 bool g_showingLoading = false;
 unsigned g_pageSeq = 0;  // id of the page on screen; its height report must carry it
-
-// Everything the app keeps (WebView2 profiles with the login sessions, accounts.txt) lives in
-// `data` next to the exe, so deleting the app's folder removes it all.
-std::wstring DataDir() {
-  static const std::wstring dir = [] {
-    std::wstring exe(32768, L'\0');
-    exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
-    return exe.substr(0, exe.find_last_of(L'\\')) + L"\\data";
-  }();
-  return dir;
-}
 
 // Run straight from inside a zip, Explorer copies the exe to a temp folder that gets cleaned up.
 bool InTempDir() {
@@ -461,52 +658,67 @@ bool PrepareDataDir() {
   return true;
 }
 
-std::wstring AccountsFile() { return DataDir() + L"\\accounts.txt"; }
-
 // accounts.txt: one line per account, tab-separated: profile, puuid, game name, tag line.
-// (Win32 file calls rather than iostreams, which would add ~100 KB to the exe.)
 void LoadAccounts() {
-  HANDLE f = CreateFileW(AccountsFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-  if (f == INVALID_HANDLE_VALUE) {  // first run, or a single-account version, whose login is in the default profile
+  if (GetFileAttributesW((DataDir() + L"\\accounts.txt").c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // first run, or a single-account version, whose login is in the default profile
     g_accounts.push_back(std::make_unique<Account>());
     g_accounts.back()->saved = true;
     return;
   }
-  std::string text;
-  char buf[4096];
-  for (DWORD got = 0; ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0;) text.append(buf, got);
-  CloseHandle(f);
-  for (size_t at = 0; at < text.size();) {
-    size_t nl = text.find('\n', at);
-    if (nl == std::string::npos) nl = text.size();
-    std::string line = text.substr(at, nl - at);
-    at = nl + 1;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty()) continue;
+  for (const auto& row : ReadRows(L"accounts.txt")) {
     auto a = std::make_unique<Account>();
     a->saved = true;
-    const std::wstring w = Wide(line);
-    size_t pos = 0;
-    for (std::wstring* field : {&a->profile, &a->puuid, &a->name, &a->tag}) {
-      const size_t end = w.find(L'\t', pos);
-      *field = w.substr(pos, end - pos);
-      if (end == std::wstring::npos) break;
-      pos = end + 1;
-    }
+    std::wstring* fields[] = {&a->profile, &a->puuid, &a->name, &a->tag};
+    for (size_t i = 0; i < row.size() && i < 4; ++i) *fields[i] = row[i];
     g_accounts.push_back(std::move(a));
   }
 }
 
 void SaveAccounts() {
-  std::string out;
+  Rows rows;
   for (const auto& a : g_accounts)
-    if (a->saved) out += Utf8(a->profile + L"\t" + a->puuid + L"\t" + a->name + L"\t" + a->tag) + "\n";
-  CreateDirectoryW(DataDir().c_str(), nullptr);
-  HANDLE f = CreateFileW(AccountsFile().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return;
-  DWORD wrote = 0;
-  WriteFile(f, out.data(), (DWORD)out.size(), &wrote, nullptr);
-  CloseHandle(f);
+    if (a->saved) rows.push_back({a->profile, a->puuid, a->name, a->tag});
+  WriteRows(L"accounts.txt", rows);
+}
+
+// Night market cards already turned over, as "puuid<TAB>BonusOfferID"; kept in revealed.txt.
+std::set<std::wstring> g_revealed;
+
+void LoadRevealed() {
+  for (const auto& row : ReadRows(L"revealed.txt"))
+    if (row.size() == 2) g_revealed.insert(row[0] + L"\t" + row[1]);
+}
+
+void SaveRevealed() {
+  Rows rows;
+  for (const auto& k : g_revealed) {
+    const size_t tab = k.find(L'\t');
+    rows.push_back({k.substr(0, tab), k.substr(tab + 1)});
+  }
+  WriteRows(L"revealed.txt", rows);
+}
+
+bool Revealed(const Account& a, const NightOffer& n) { return g_revealed.count(a.puuid + L"\t" + n.id) > 0; }
+
+// Forgets `puuid`'s turned cards that aren't in `night`: those of a market that has ended.
+void PruneRevealed(const std::wstring& puuid, const std::vector<NightOffer>& night) {
+  if (puuid.empty()) return;
+  const std::wstring prefix = puuid + L"\t";
+  bool changed = false;
+  for (auto it = g_revealed.begin(); it != g_revealed.end();) {
+    const std::wstring& k = *it;
+    const bool stale = k.rfind(prefix, 0) == 0 &&
+                       std::none_of(night.begin(), night.end(),
+                                    [&](const NightOffer& n) { return k.compare(prefix.size(), std::wstring::npos, n.id) == 0; });
+    if (stale) {
+      it = g_revealed.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (changed) SaveRevealed();
 }
 
 Account* Find(const std::wstring& profile) {
@@ -652,7 +864,7 @@ void Render();
 void ShowLogin(Account& a) {
   g_signingIn = &a;
   if (g_viewCtl) g_viewCtl->put_IsVisible(FALSE);
-  FitClient(kNarrowW, kLoginH);
+  FitClient(kLoginW, kLoginH);
   a.auth->put_IsVisible(TRUE);
   a.auth->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
   SetWindowTextW(g_hwnd, (std::wstring(kAppName) + L" - Sign in (Esc to go back)").c_str());
@@ -685,6 +897,7 @@ void CancelLogin() {
 void RemoveAccount(Account& a) {
   CloseAuth(a);
   DeleteProfile(a.profile);
+  PruneRevealed(a.puuid, {});
   Erase(&a);
   SaveAccounts();
   Render();
@@ -709,6 +922,9 @@ void ApplyResult(const std::wstring& profile, Result r) {
       a->tag = r.tag;
     }
     a->items = std::move(r.items);
+    a->night = std::move(r.night);
+    a->nightEnd = r.nightEnd;
+    PruneRevealed(a->puuid, a->night);
     a->state = State::Ready;
     SaveAccounts();
   }
@@ -878,8 +1094,37 @@ void AddAccount() {
   StartAuth(*g_accounts.back(), true);
 }
 
-// One section per account, in a row of four cards each when there are several. `seq` tags the
-// page's height report.
+// "Ends in 4d 12h", "Ends in 5h 20m" or "Ends in 20m".
+std::wstring EndsIn(std::time_t end) {
+  const long long s = std::max<long long>(end - std::time(nullptr), 60);
+  const long long d = s / 86400, h = s % 86400 / 3600, m = s % 3600 / 60;
+  if (d > 0) return L"Ends in " + std::to_wstring(d) + L"d " + std::to_wstring(h) + L"h";
+  if (h > 0) return L"Ends in " + std::to_wstring(h) + L"h " + std::to_wstring(m) + L"m";
+  return L"Ends in " + std::to_wstring(m) + L"m";
+}
+
+// The account's night market, if one is on: each card face down until it's clicked once.
+std::wstring NightMarket(const Account& a) {
+  if (a.night.empty() || a.nightEnd <= std::time(nullptr)) return L"";
+  std::wstring cards;
+  for (const NightOffer& n : a.night) {
+    std::wstring was;
+    if (n.base > n.vp && n.vp >= 0) {
+      was = L"<div class=\"was\"><s>" + Commas(n.base) + L"</s>" +
+            (n.off > 0 ? L"<span class=\"off\">-" + std::to_wstring(n.off) + L"%</span>" : L"") + L"</div>";
+    }
+    cards += L"<div class=\"flip" + std::wstring(Revealed(a, n) ? L" open" : L"") + L"\" data-id=\"" + Esc(n.id) +
+             L"\"" + (n.tier.empty() ? L"" : L" style=\"--tier:" + n.tier + L"\"") +
+             L"><div class=\"face back\">REVEAL</div><div class=\"face front card\">" + CardInside(n, was) +
+             L"</div></div>";
+  }
+  return L"<div class=\"nm\"><div class=\"nm-head\"><span class=\"nm-title\">NIGHT MARKET</span>"
+         L"<span class=\"nm-ends\">" + EndsIn(a.nightEnd) + L"</span></div><div class=\"grid\">" + cards +
+         L"</div></div>";
+}
+
+// One section per account: its daily store in a row of four cards, then its night market.
+// `seq` tags the page's height report.
 std::wstring AccountsPage(const std::vector<Account*>& shown, unsigned seq) {
   std::wstring body;
   for (const Account* a : shown) {
@@ -892,7 +1137,7 @@ std::wstring AccountsPage(const std::vector<Account*>& shown, unsigned seq) {
             L"\" data-confirm=\"Click again to remove\">Remove</button></div>";
     switch (a->state) {
       case State::Ready:
-        body += Cards(a->items);
+        body += Cards(a->items) + NightMarket(*a);
         break;
       case State::Loading:
         body += L"<p>Loading...</p>";
@@ -907,10 +1152,17 @@ std::wstring AccountsPage(const std::vector<Account*>& shown, unsigned seq) {
     body += L"</section>";
   }
   body += L"<button class=\"add\" data-msg=\"add\">+ Add account</button>";
-  // Buttons speak through data-msg; Remove asks for a second click. Card images have a fixed CSS
-  // height, so the layout is final here: report it for FitClient.
+  // A face-down card turns over and says so; buttons speak through data-msg; Remove asks for a
+  // second click. Card images have a fixed CSS height, so the layout is final here: report it for
+  // FitClient.
   body += LR"JS(<script>
 document.onclick = e => {
+  const f = e.target.closest('.flip:not(.open)');
+  if (f) {
+    f.classList.add('open');
+    chrome.webview.postMessage('reveal:' + f.dataset.id);
+    return;
+  }
   const b = e.target.closest('button[data-msg]');
   if (!b) return;
   if (b.dataset.confirm && !b.classList.contains('armed')) {
@@ -925,7 +1177,7 @@ document.onclick = e => {
 chrome.webview.postMessage('h:)JS" +
           std::to_wstring(seq) + LR"JS(:' + Math.ceil(document.body.getBoundingClientRect().height));
 </script>)JS";
-  return Page(body, shown.size() > 1 ? L"wide" : L"");
+  return Page(body);
 }
 
 void ShowPage(const std::wstring& html, bool loading) {
@@ -936,6 +1188,7 @@ void ShowPage(const std::wstring& html, bool loading) {
 void ShowLoading() {
   if (g_showingLoading) return;
   ++g_pageSeq;  // a late report from the page it replaces no longer counts
+  FitClient(kLoadW, kLoadH);
   ShowPage(LoadingPage(), true);
 }
 
@@ -970,11 +1223,12 @@ void Render() {
     ShowLoading();
     return;
   }
-  FitClient(shown.size() > 1 ? kWideW : kNarrowW, 0);
+  FitClient(kPageW, 0);
   ShowPage(AccountsPage(shown, ++g_pageSeq), false);
 }
 
-// Messages from the store page: "h:<page seq>:<height>" once per page, and its buttons' data-msg.
+// Messages from the store page: "h:<page seq>:<height>" once per page, "reveal:<BonusOfferID>"
+// when a night market card is turned over, and its buttons' data-msg.
 // Only this WebView has the handler; the sign-in pages can't talk to the app.
 HRESULT OnPageMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* e) {
   LPWSTR raw = nullptr;
@@ -989,6 +1243,19 @@ HRESULT OnPageMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* 
   Defer([m] {
     if (m == L"add") {
       AddAccount();
+      return;
+    }
+    if (m.rfind(L"reveal:", 0) == 0) {  // the page has already turned the card: just remember it
+      const std::wstring id = m.substr(7);
+      for (const auto& a : g_accounts) {
+        for (const NightOffer& n : a->night) {
+          if (n.id == id && !a->puuid.empty()) {
+            g_revealed.insert(a->puuid + L"\t" + id);
+            SaveRevealed();
+            return;
+          }
+        }
+      }
       return;
     }
     const size_t colon = m.find(L':');
@@ -1079,6 +1346,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     return 1;
   }
   LoadAccounts();
+  LoadRevealed();
 
   WNDCLASSEXW wc{sizeof wc};
   wc.lpfnWndProc = WndProc;
@@ -1092,7 +1360,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   RegisterClassExW(&wc);
 
   const UINT dpi = GetDpiForSystem();
-  RECT r{0, 0, MulDiv(g_accounts.size() > 1 ? kWideW : kNarrowW, dpi, 96), MulDiv(kLoginH, dpi, 96)};
+  RECT r{0, 0, MulDiv(kLoadW, dpi, 96), MulDiv(kLoadH, dpi, 96)};  // it opens on the loading screen
   AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
   g_hwnd = CreateWindowExW(0, wc.lpszClassName, kAppName, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
