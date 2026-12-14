@@ -13,7 +13,6 @@
   - 登入頁不接訊息。`LockDown()` 對商店頁和登入頁都關掉瀏覽器行為；右鍵選單只在輸入框出現（貼密碼用）。登入頁的新視窗不擋（Google、Apple 等第三方登入可能要開）
 - `src/core.h`：純函式（Riot／valorant-api.com 回應的解析、登入轉址、資料檔文字、送給頁面的 JSON），`tests/core.test.cpp` 測它
   - JSON 用 Windows.Data.Json 讀，所以 C++ 測試要連 `windowsapp.lib`、只能在 Windows 跑
-  - 不要用 `swprintf` 這類 printf 家族：exe 會多約 25 KB
 - `src/ui.html`：商店頁
   - 純函式區是 `// ---------- core (pure: no DOM) ----------` 到 `// ---------- page ----------`，`tests/ui.test.js` 測它
   - 高度回報給 `FitClient`：C++ 先調寬度再送 `accounts`，新寬度常常晚一步才到頁面（名稱折行不同）。所以畫完後一秒內 body 大小一變就再回報；只回報一次的話，視窗常多出約 60px 空白
