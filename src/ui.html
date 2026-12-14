@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valorant Daily Store</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  /* the background is main.cpp's kBg too: the window shows it before the page is drawn */
+  body { margin: 0; padding: 20px; background: #0e1014; color: #dfe3ea;
+         font: 15px/1.5 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif; }
+  p { margin: 0 4px 12px; color: #c3c9d4; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .card { background: #1e2128; border: 1px solid #2c3038; border-radius: 12px;
+          padding: 14px; display: flex; flex-direction: column; }
+  .card img, .noimg { width: 100%; height: 96px; object-fit: contain; }
+  .name { margin-top: 10px; font-size: 14px; font-weight: 600; }
+  /* price row at the card's bottom, level across a row however the names wrap; rarity dot on its right */
+  .bottom { margin-top: auto; padding-top: 6px; display: flex; align-items: center; justify-content: space-between; }
+  .vp { color: #c9b177; font-size: 13px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  section + section { margin-top: 24px; }
+  /* night market: six cards a row, each face down until clicked */
+  .nm { margin-top: 18px; }
+  .nm-head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 10px; }
+  .nm-title { font-size: 13px; font-weight: 700; letter-spacing: .08em; color: #e8e8e8; }
+  .nm-ends { font-size: 12px; color: #8a909b; }
+  .nm .grid { grid-template-columns: repeat(6, 1fr); }
+  .nm .card { padding: 12px; }
+  .nm .card img, .nm .noimg { height: 80px; }
+  .nm .name { font-size: 13px; }
+  .was { margin-top: auto; padding-top: 6px; display: flex; align-items: center; gap: 6px;
+         font-size: 12px; line-height: 1.3; }
+  .was s { color: #6b717c; }
+  .off { font-size: 11px; font-weight: 600; color: #9aa0aa; background: #2a2e36; border-radius: 4px; padding: 0 5px; }
+  .was + .bottom { margin-top: 2px; padding-top: 0; }
+  /* both faces share one grid cell, so it's as tall as the face-up card: turning one never moves the layout */
+  .flip { display: grid; perspective: 900px; cursor: pointer; }
+  .flip.open { cursor: default; }
+  .face { grid-area: 1 / 1; backface-visibility: hidden; transition: transform .55s ease; }
+  .front { transform: rotateY(180deg); }
+  .open .front { transform: none; }
+  .open .back { transform: rotateY(-180deg); }
+  /* face down: nothing about the skin, except its rarity's color on hover */
+  .back { display: flex; align-items: center; justify-content: center; border-radius: 12px;
+          background: #181b21; border: 1px solid #2c3038; color: #50555f;
+          font-size: 11px; font-weight: 700; letter-spacing: .18em;
+          transition: transform .55s ease, border-color .15s, color .15s; }
+  .flip:not(.open):hover .back { border-color: var(--tier, #8a909b); color: var(--tier, #8a909b); }
+  .head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 12px; }
+  .who { font-size: 18px; font-weight: 600; color: #e8e8e8; }
+  .tag { margin-left: 4px; color: #8a909b; font-weight: 400; }
+  button { font: inherit; font-size: 13px; color: #dfe3ea; background: #2a2e36; cursor: pointer;
+           border: 1px solid #3a3f49; border-radius: 6px; padding: 3px 12px; margin-left: 6px; }
+  button:hover { background: #343944; }
+  .link { background: none; border: none; color: #8a909b; padding: 0; }
+  .link:hover, .link.armed { background: none; color: #ff4655; }
+  .add { margin: 20px 4px 0; }
+  .center { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            font-size: 20px; font-weight: 600; color: #e8e8e8;
+            padding-left: 1.2em; }  /* mirrors .dots so the word itself sits dead center */
+  .dots { display: inline-block; width: 1.2em; }  /* fixed width: the text doesn't shift as dots grow */
+</style>
+</head>
+<body>
+<!-- The page opens on the loading screen; main.cpp's window opens at its size. -->
+<div id="loading" class="center">Loading<span class="dots" id="dots">.</span></div>
+<main id="store" hidden></main>
+<script>
+'use strict';
+// ---------- core (pure: no DOM) ----------
+
+const REMOVE = 'Remove', REMOVE_SURE = 'Click again to remove';
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// 1234567 -> "1,234,567"
+const commas = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+// A rarity color goes into a style attribute: only "#rrggbb" gets through.
+const color = c => /^#[0-9a-f]{6}$/i.test(c || '') ? c : '';
+
+// Seconds left -> "Ends in 4d 12h", "Ends in 5h 20m" or "Ends in 20m" (a minute at least).
+function endsIn(left) {
+  const s = Math.max(Math.floor(left), 60);
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d > 0) return `Ends in ${d}d ${h}h`;
+  if (h > 0) return `Ends in ${h}h ${m}m`;
+  return `Ends in ${m}m`;
+}
+
+// A card's picture and name, then `extra`, then its price row with the rarity dot.
+function cardInside(it, extra = '') {
+  const tier = color(it.tier);
+  return (it.icon ? `<img src="${esc(it.icon)}" alt="">` : '<div class="noimg"></div>') +
+    `<div class="name">${esc(it.name)}</div>${extra}` +
+    `<div class="bottom"><span class="vp">${it.vp >= 0 ? commas(it.vp) + ' VP' : ''}</span>` +
+    (tier ? `<span class="dot" style="background:${tier}"></span>` : '') + '</div>';
+}
+
+function cardsHtml(items) {
+  return '<div class="grid">' + items.map(it => `<div class="card">${cardInside(it)}</div>`).join('') + '</div>';
+}
+
+// The night market: each card face down until it has been turned over (`open` from main.cpp, or
+// its id in `turned`, the cards turned since).
+function nightHtml(night, turned) {
+  const cards = night.cards.map(n => {
+    const was = n.base > n.vp && n.vp >= 0
+      ? `<div class="was"><s>${commas(n.base)}</s>${n.off > 0 ? `<span class="off">-${n.off}%</span>` : ''}</div>`
+      : '';
+    const tier = color(n.tier);
+    return `<div class="flip${n.open || turned.has(n.id) ? ' open' : ''}" data-id="${esc(n.id)}"` +
+      (tier ? ` style="--tier:${tier}"` : '') +
+      `><div class="face back">REVEAL</div><div class="face front card">${cardInside(n, was)}</div></div>`;
+  }).join('');
+  return '<div class="nm"><div class="nm-head"><span class="nm-title">NIGHT MARKET</span>' +
+    `<span class="nm-ends">${endsIn(night.left)}</span></div><div class="grid">${cards}</div></div>`;
+}
+
+// One section per account: its daily store in a row of four cards, then its night market; the
+// add button last. `armed`: the profile whose Remove waits for the second click.
+function storeHtml(accounts, { turned = new Set(), armed = null } = {}) {
+  let body = '';
+  for (const a of accounts) {
+    const p = esc(a.profile);
+    const who = a.name ? esc(a.name) + (a.tag ? `<span class="tag">#${esc(a.tag)}</span>` : '') : 'Riot account';
+    const sure = armed === a.profile;
+    body += `<section><div class="head"><div class="who">${who}</div>` +
+      `<button class="link${sure ? ' armed' : ''}" data-verb="remove" data-profile="${p}">${sure ? REMOVE_SURE : REMOVE}</button></div>`;
+    if (a.state === 'ready') body += cardsHtml(a.items) + (a.night ? nightHtml(a.night, turned) : '');
+    else if (a.state === 'loading') body += '<p>Loading...</p>';
+    else if (a.state === 'signedout') body += `<p>Signed out.<button data-verb="signin" data-profile="${p}">Sign in</button></p>`;
+    else body += `<p>${esc(a.error)}<button data-verb="retry" data-profile="${p}">Retry</button></p>`;
+    body += '</section>';
+  }
+  return body + '<button class="add" data-verb="add">+ Add account</button>';
+}
+
+// ---------- page ----------
+
+const $ = id => document.getElementById(id);
+const loadingEl = $('loading'), storeEl = $('store');
+let accounts = [], seq = 0;
+const turned = new Set();  // cards turned over on this page (main.cpp's next state has them too)
+let armed = null, armedTimer = 0;
+
+// ---- talking to main.cpp (docs/PLAN.md, App shell) ----
+// To it: a verb, then its fields on separate lines. From it: JSON { type: ... }.
+const wv = window.chrome && window.chrome.webview;
+function send(...parts) {
+  if (wv) wv.postMessage(parts.join('\n'));
+  else fakeHost(parts);
+}
+function onHost(d) {
+  if (d.type === 'loading') {
+    storeEl.hidden = true;
+    loadingEl.hidden = false;
+  } else if (d.type === 'accounts') {
+    accounts = d.accounts;
+    seq = d.seq;
+    render();
+  }
+}
+if (wv) wv.addEventListener('message', e => onHost(e.data));
+
+// Opened in a browser (to look at the page): a stand-in for main.cpp with made-up accounts.
+function fakeHost([verb]) {
+  if (verb !== 'ready') return;
+  const skin = (name, vp, tier) => ({ name, icon: '', tier, vp });
+  const deal = (id, name, base, vp, off, tier, open) => ({ ...skin(name, vp, tier), id, base, off, open });
+  setTimeout(() => onHost({ type: 'accounts', seq: 1, accounts: [
+    { profile: '', name: 'Player', tag: 'TW1', state: 'ready',
+      items: [skin('Prime Vandal', 1775, '#5a9fe2'), skin('Reaver Sheriff', 1775, '#d1548d'),
+              skin('Oni Phantom', 2175, '#f5955b'), skin('Glitchpop Odin', 2175, '#f5955b')],
+      night: { left: 4 * 86400 + 12 * 3600, cards: [
+        deal('b1', 'Sovereign Ghost', 1775, 1189, 33, '#d1548d', true), deal('b2', 'Ion Operator', 1775, 1065, 40, '#d1548d', false),
+        deal('b3', 'Spline Spectre', 1275, 829, 35, '#009587', false), deal('b4', 'Elderflame Frenzy', 2475, 1609, 35, '#fad663', false),
+        deal('b5', 'Nebula Guardian', 875, 613, 30, '#5a9fe2', false), deal('b6', 'Forsaken Classic', 1775, 1243, 30, '#d1548d', false)] } },
+    { profile: 'acc-1', name: 'Second', tag: '0000', state: 'signedout', items: [] },
+    { profile: 'acc-2', name: 'Third', tag: 'EU1', state: 'failed', error: "Couldn't reach Riot. Check your connection.", items: [] },
+  ] }));
+}
+
+// The page's height, for main.cpp's FitClient. Card pictures have a fixed CSS height, so it's
+// known as soon as the page is drawn, but the window's new width (main.cpp sets it just before
+// sending the accounts) can reach the page a moment later and wrap names differently: for a
+// second after each render, report again whenever the body's size changes.
+let fitUntil = 0;
+const reportHeight = () => send('height', seq, Math.ceil(document.body.getBoundingClientRect().height));
+new ResizeObserver(() => { if (!storeEl.hidden && Date.now() < fitUntil) reportHeight(); }).observe(document.body);
+
+function render() {
+  loadingEl.hidden = true;
+  storeEl.hidden = false;
+  storeEl.innerHTML = storeHtml(accounts, { turned, armed });
+  fitUntil = Date.now() + 1000;
+  reportHeight();
+}
+
+// Remove asks for a second click within 3 seconds.
+function setArmed(profile) {
+  armed = profile;
+  for (const b of storeEl.querySelectorAll('[data-verb=remove]')) {
+    const sure = b.dataset.profile === profile;
+    b.classList.toggle('armed', sure);
+    b.textContent = sure ? REMOVE_SURE : REMOVE;
+  }
+  clearTimeout(armedTimer);
+  if (profile !== null) armedTimer = setTimeout(() => setArmed(null), 3000);
+}
+
+// A face-down card turns over and says so; buttons send their verb and account.
+document.onclick = e => {
+  const f = e.target.closest('.flip:not(.open)');
+  if (f) {
+    f.classList.add('open');
+    turned.add(f.dataset.id);
+    send('reveal', f.dataset.id);
+    return;
+  }
+  const b = e.target.closest('button[data-verb]');
+  if (!b) return;
+  const { verb, profile } = b.dataset;
+  if (verb === 'remove' && armed !== profile) return setArmed(profile);
+  if (verb === 'remove') setArmed(null);
+  send(verb, ...(profile === undefined ? [] : [profile]));
+};
+
+let dots = 1;
+setInterval(() => { dots = dots % 3 + 1; $('dots').textContent = '.'.repeat(dots); }, 400);
+
+send('ready');
+</script>
+</body>
+</html>

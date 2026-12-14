@@ -1,0 +1,17 @@
+# On every push and pull request: the page's pure functions (Node) and src/core.h (MSVC).
+name: test
+on: [push, pull_request]
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node tests/ui.test.js
+  core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: powershell -ExecutionPolicy Bypass -File build.ps1 -Test

@@ -1,6 +1,8 @@
 // valorant-store: show today's VALORANT daily store, and the night market when one is on, for one
 // or more Riot accounts. Each account signs in on Riot's own login page in its own WebView2
-// profile, so its session survives restarts.
+// profile, so its session survives restarts. The store page is src/ui.html (embedded); this file
+// signs in, asks Riot and valorant-api.com, and tells the page what to show. Parsing what comes
+// back is in core.h.
 // Runs locally against the player's own accounts; tokens never leave this process except to Riot.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -18,10 +20,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <ctime>
 #include <cwchar>
-#include <cwctype>
 #include <functional>
 #include <future>
 #include <memory>
@@ -29,16 +29,19 @@
 #include <set>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "WebView2.h"
+#include "core.h"
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
-using winrt::Windows::Data::Json::JsonArray;
-using winrt::Windows::Data::Json::JsonObject;
-using winrt::Windows::Data::Json::JsonValueType;
+using core::Item;
+using core::JsonArray;
+using core::JsonObject;
+using core::JsonValueType;
+using core::NightOffer;
+using core::Rows;
 
 namespace {
 
@@ -53,119 +56,15 @@ constexpr wchar_t kRiotUa[] = L"RiotClient/63.0.9.4909983.4789131 rso-auth (Wind
 constexpr wchar_t kClientPlatform[] =
     L"eyJwbGF0Zm9ybVR5cGUiOiAiUEMiLCAicGxhdGZvcm1PUyI6ICJXaW5kb3dzIiwgInBsYXRmb3JtT1NWZXJzaW9uIjog"
     L"IjEwLjAuMTkwNDIuMS4yNTYuNjRiaXQiLCAicGxhdGZvcm1DaGlwc2V0IjogIlVua25vd24ifQ==";
-constexpr wchar_t kVpUuid[] = L"85ad13f7-3d1b-5128-9eb2-7cde8abe3cf8";
 constexpr wchar_t kFallbackVersion[] = L"release-10.00-shipping-0-0000000";
 constexpr wchar_t kAppName[] = L"Valorant Daily Store";
 constexpr wchar_t kViewProfile[] = L"view";  // the store page's own profile; never signs in
+constexpr int kUiResource = 2;               // res/app.rc: src/ui.html
 constexpr UINT WM_APP_RUN = WM_APP + 1;
-constexpr COLORREF kBg = RGB(14, 16, 20);
+constexpr COLORREF kBg = RGB(14, 16, 20);    // the page's background (ui.html's body)
 // Client sizes in CSS pixels: the loading screen, the sign-in page, and the store page's width
 // (four cards a row).
 constexpr int kLoadW = 460, kLoadH = 400, kLoginW = 544, kLoginH = 800, kPageW = 920;
-
-// ---------- strings ----------
-std::wstring Wide(std::string_view s) {
-  if (s.empty()) return {};
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-  std::wstring w(n, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-  return w;
-}
-
-std::string Utf8(std::wstring_view w) {
-  if (w.empty()) return {};
-  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-  std::string s(n, '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-  return s;
-}
-
-std::wstring Esc(const std::wstring& s) {
-  std::wstring o;
-  for (wchar_t c : s) {
-    switch (c) {
-      case L'&': o += L"&amp;"; break;
-      case L'<': o += L"&lt;"; break;
-      case L'>': o += L"&gt;"; break;
-      case L'"': o += L"&quot;"; break;
-      case L'\'': o += L"&#39;"; break;
-      default: o += c;
-    }
-  }
-  return o;
-}
-
-std::wstring Commas(long long n) {
-  std::wstring s = std::to_wstring(n);
-  for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, L",");
-  return s;
-}
-
-// Value of `key` in an a=1&b=2 query/fragment string.
-std::wstring Param(const std::wstring& q, const wchar_t* key) {
-  const std::wstring k = std::wstring(key) + L"=";
-  for (size_t pos = 0; pos < q.size();) {
-    size_t end = q.find(L'&', pos);
-    if (end == std::wstring::npos) end = q.size();
-    if (q.compare(pos, k.size(), k) == 0) return q.substr(pos + k.size(), end - pos - k.size());
-    pos = end + 1;
-  }
-  return {};
-}
-
-std::string B64UrlDecode(std::string_view in) {
-  static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  std::string out;
-  int val = 0, bits = -8;
-  for (char ch : in) {
-    const char* p = ch ? std::strchr(kTable, ch) : nullptr;
-    if (!p) break;  // '=' padding or junk ends the data
-    val = (val << 6) + int(p - kTable);
-    bits += 6;
-    if (bits >= 0) {
-      out.push_back(char((val >> bits) & 0xFF));
-      bits -= 8;
-    }
-  }
-  return out;
-}
-
-// ---------- JSON (Windows.Data.Json; null/empty on any shape mismatch) ----------
-JsonObject Parse(const std::string& body) {
-  JsonObject o{nullptr};
-  if (!body.empty() && !JsonObject::TryParse(winrt::to_hstring(body), o)) o = nullptr;
-  return o;
-}
-
-JsonArray ParseArr(const std::string& body) {
-  JsonArray a{nullptr};
-  if (!body.empty() && !JsonArray::TryParse(winrt::to_hstring(body), a)) a = nullptr;
-  return a;
-}
-
-JsonObject Obj(const JsonObject& o, const wchar_t* k) {
-  if (!o || !o.HasKey(k)) return nullptr;
-  auto v = o.Lookup(k);
-  return v.ValueType() == JsonValueType::Object ? v.GetObject() : nullptr;
-}
-
-JsonArray Arr(const JsonObject& o, const wchar_t* k) {
-  if (!o || !o.HasKey(k)) return nullptr;
-  auto v = o.Lookup(k);
-  return v.ValueType() == JsonValueType::Array ? v.GetArray() : nullptr;
-}
-
-std::wstring Str(const JsonObject& o, const wchar_t* k) {
-  if (!o || !o.HasKey(k)) return {};
-  auto v = o.Lookup(k);
-  return v.ValueType() == JsonValueType::String ? std::wstring(v.GetString()) : std::wstring{};
-}
-
-double Num(const JsonObject& o, const wchar_t* k, double fallback = 0) {
-  if (!o || !o.HasKey(k)) return fallback;
-  auto v = o.Lookup(k);
-  return v.ValueType() == JsonValueType::Number ? v.GetNumber() : fallback;
-}
 
 // ---------- HTTP (WinHTTP; Schannel's TLS passes Riot's Cloudflare without tweaks) ----------
 struct Resp {
@@ -239,45 +138,21 @@ std::wstring DataDir() {
   return dir;
 }
 
-using Rows = std::vector<std::vector<std::wstring>>;
-
-// A UTF-8 text file in the data folder as rows of tab-separated fields, blank lines skipped;
-// empty if it's missing. (Win32 file calls rather than iostreams, which would add ~100 KB to the exe.)
+// A UTF-8 text file in the data folder as rows (core::ParseRows); empty if it's missing.
+// (Win32 file calls rather than iostreams, which would add ~100 KB to the exe.)
 Rows ReadRows(const wchar_t* name) {
-  Rows rows;
   HANDLE f = CreateFileW((DataDir() + L"\\" + name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                          OPEN_EXISTING, 0, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return rows;
+  if (f == INVALID_HANDLE_VALUE) return {};
   std::string text;
   char buf[4096];
   for (DWORD got = 0; ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0;) text.append(buf, got);
   CloseHandle(f);
-  const std::wstring w = Wide(text);
-  for (size_t at = 0; at < w.size();) {
-    size_t nl = w.find(L'\n', at);
-    if (nl == std::wstring::npos) nl = w.size();
-    std::wstring line = w.substr(at, nl - at);
-    at = nl + 1;
-    if (!line.empty() && line.back() == L'\r') line.pop_back();
-    if (line.empty()) continue;
-    auto& row = rows.emplace_back();
-    for (size_t pos = 0;;) {
-      const size_t end = line.find(L'\t', pos);
-      row.push_back(line.substr(pos, end - pos));
-      if (end == std::wstring::npos) break;
-      pos = end + 1;
-    }
-  }
-  return rows;
+  return core::ParseRows(core::Wide(text));
 }
 
 void WriteRows(const wchar_t* name, const Rows& rows) {
-  std::wstring text;
-  for (const auto& row : rows) {
-    for (size_t i = 0; i < row.size(); ++i) text += (i ? L"\t" : L"") + row[i];
-    text += L'\n';
-  }
-  const std::string out = Utf8(text);
+  const std::string out = core::Utf8(core::JoinRows(rows));
   CreateDirectoryW(DataDir().c_str(), nullptr);
   HANDLE f = CreateFileW((DataDir() + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -287,196 +162,41 @@ void WriteRows(const wchar_t* name, const Rows& rows) {
   CloseHandle(f);
 }
 
-// ---------- pages ----------
-// A full page around `body`.
-std::wstring Page(const std::wstring& body) {
-  return LR"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Valorant</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 20px; background: #0e1014; color: #dfe3ea;
-         font: 15px/1.5 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif; }
-  p { margin: 0 4px 12px; color: #c3c9d4; }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-  .card { background: #1e2128; border: 1px solid #2c3038; border-radius: 12px;
-          padding: 14px; display: flex; flex-direction: column; }
-  .card img, .noimg { width: 100%; height: 96px; object-fit: contain; }
-  .name { margin-top: 10px; font-size: 14px; font-weight: 600; }
-  /* price row at the card's bottom, level across a row however the names wrap; rarity dot on its right */
-  .bottom { margin-top: auto; padding-top: 6px; display: flex; align-items: center; justify-content: space-between; }
-  .vp { color: #c9b177; font-size: 13px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
-  section + section { margin-top: 24px; }
-  /* night market: six cards a row, each face down until clicked */
-  .nm { margin-top: 18px; }
-  .nm-head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 10px; }
-  .nm-title { font-size: 13px; font-weight: 700; letter-spacing: .08em; color: #e8e8e8; }
-  .nm-ends { font-size: 12px; color: #8a909b; }
-  .nm .grid { grid-template-columns: repeat(6, 1fr); }
-  .nm .card { padding: 12px; }
-  .nm .card img, .nm .noimg { height: 80px; }
-  .nm .name { font-size: 13px; }
-  .was { margin-top: auto; padding-top: 6px; display: flex; align-items: center; gap: 6px;
-         font-size: 12px; line-height: 1.3; }
-  .was s { color: #6b717c; }
-  .off { font-size: 11px; font-weight: 600; color: #9aa0aa; background: #2a2e36; border-radius: 4px; padding: 0 5px; }
-  .was + .bottom { margin-top: 2px; padding-top: 0; }
-  /* both faces share one grid cell, so it's as tall as the face-up card: turning one never moves the layout */
-  .flip { display: grid; perspective: 900px; cursor: pointer; }
-  .flip.open { cursor: default; }
-  .face { grid-area: 1 / 1; backface-visibility: hidden; transition: transform .55s ease; }
-  .front { transform: rotateY(180deg); }
-  .open .front { transform: none; }
-  .open .back { transform: rotateY(-180deg); }
-  /* face down: nothing about the skin, except its rarity's color on hover */
-  .back { display: flex; align-items: center; justify-content: center; border-radius: 12px;
-          background: #181b21; border: 1px solid #2c3038; color: #50555f;
-          font-size: 11px; font-weight: 700; letter-spacing: .18em;
-          transition: transform .55s ease, border-color .15s, color .15s; }
-  .flip:not(.open):hover .back { border-color: var(--tier, #8a909b); color: var(--tier, #8a909b); }
-  .head { display: flex; align-items: baseline; justify-content: space-between; margin: 0 4px 12px; }
-  .who { font-size: 18px; font-weight: 600; color: #e8e8e8; }
-  .tag { margin-left: 4px; color: #8a909b; font-weight: 400; }
-  button { font: inherit; font-size: 13px; color: #dfe3ea; background: #2a2e36; cursor: pointer;
-           border: 1px solid #3a3f49; border-radius: 6px; padding: 3px 12px; margin-left: 6px; }
-  button:hover { background: #343944; }
-  .link { background: none; border: none; color: #8a909b; padding: 0; }
-  .link:hover, .link.armed { background: none; color: #ff4655; }
-  .add { margin: 20px 4px 0; }
-  .center { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-            font-size: 20px; font-weight: 600; color: #e8e8e8;
-            padding-left: 1.2em; }  /* mirrors .dots so the word itself sits dead center */
-  .dots { display: inline-block; width: 1.2em; }  /* fixed width: the text doesn't shift as dots grow */
-</style></head><body>)HTML" +
-         body + L"</body></html>";
-}
-
-std::wstring LoadingPage() {
-  return Page(
-      L"<div class=\"center\">Loading<span class=\"dots\" id=\"d\">.</span></div>"
-      L"<script>let n=1;setInterval(()=>{n=n%3+1;"
-      L"document.getElementById('d').textContent='.'.repeat(n)},400)</script>");
-}
-
-struct Item {
-  std::wstring uuid, name, icon;
-  std::wstring tier;  // rarity color, "#rrggbb"; empty if unknown
-  long long vp = -1;
-};
-
-// A night market card. `vp` is the discounted price.
-struct NightOffer : Item {
-  std::wstring id;      // BonusOfferID: new for every night market, so it keys "revealed"
-  long long base = -1;  // price before the discount
-  int off = 0;          // discount, percent
-};
-
-// A card's picture and name, then `extra`, then its price row with the rarity dot.
-std::wstring CardInside(const Item& it, const std::wstring& extra = L"") {
-  std::wstring h = it.icon.empty() ? L"<div class=\"noimg\"></div>" : L"<img src=\"" + Esc(it.icon) + L"\" alt=\"\">";
-  h += L"<div class=\"name\">" + Esc(it.name) + L"</div>" + extra;
-  h += L"<div class=\"bottom\"><span class=\"vp\">" + (it.vp >= 0 ? Commas(it.vp) + L" VP" : L"") + L"</span>";
-  if (!it.tier.empty()) h += L"<span class=\"dot\" style=\"background:" + it.tier + L"\"></span>";
-  return h + L"</div>";
-}
-
-std::wstring Cards(const std::vector<Item>& items) {
-  std::wstring cards;
-  for (const auto& it : items) cards += L"<div class=\"card\">" + CardInside(it) + L"</div>";
-  return L"<div class=\"grid\">" + cards + L"</div>";
-}
-
 // ---------- store ----------
-// VP price from a Cost dict: the known VP id if present, else its single currency
-// (Riot's live VP id has differed from the documented one).
-long long Vp(const JsonObject& cost) {
-  if (!cost || cost.Size() == 0) return -1;
-  auto num = [](const auto& v) { return v.ValueType() == JsonValueType::Number ? (long long)v.GetNumber() : -1LL; };
-  if (cost.HasKey(kVpUuid)) return num(cost.Lookup(kVpUuid));
-  if (cost.Size() == 1) return num(cost.First().Current().Value());
-  return -1;
-}
-
-// The skin a storefront offer sells, and its VP price.
-Item OfferItem(const JsonObject& o) {
-  Item it;
-  JsonArray rewards = Arr(o, L"Rewards");
-  if (rewards && rewards.Size() > 0 && rewards.GetAt(0).ValueType() == JsonValueType::Object)
-    it.uuid = Str(rewards.GetAt(0).GetObject(), L"ItemID");
-  if (it.uuid.empty()) it.uuid = Str(o, L"OfferID");
-  it.vp = Vp(Obj(o, L"Cost"));
-  return it;
-}
-
-std::wstring Lower(std::wstring s) {
-  for (auto& c : s) c = std::towlower(c);
-  return s;
-}
-
-// Skin level uuid (lowercase) -> rarity color "#rrggbb".
-using TierMap = std::unordered_map<std::wstring, std::wstring>;
-
-TierMap TiersFrom(const Rows& rows) {  // tiers.txt past its version line
-  TierMap m;
-  for (size_t i = 1; i < rows.size(); ++i)
-    if (rows[i].size() == 2) m[rows[i][0]] = rows[i][1];
-  return m;
-}
-
-// valorant-api.com keeps rarity on the skin, not on the skin level the store sells, so this takes
-// the full skin list (~0.5 MB gzipped), once per game version `ver`. tiers.txt keeps the result:
-// the version, then one "level uuid<TAB>color" per line. Safe to call from several threads.
-std::shared_ptr<const TierMap> Tiers(const Http& http, const std::wstring& ver) {
+// Rarity colors by skin level, from valorant-api.com's full skin list (~0.5 MB gzipped), once per
+// game version `ver`. tiers.txt keeps the result: the version, then one "level uuid<TAB>color" per
+// line. Safe to call from several threads.
+std::shared_ptr<const core::TierMap> Tiers(const Http& http, const std::wstring& ver) {
   static std::mutex mu;
-  static std::shared_ptr<const TierMap> kept;
+  static std::shared_ptr<const core::TierMap> kept;
   static std::wstring keptVer;
   std::lock_guard lock(mu);
   if (kept && keptVer == ver) return kept;
   const Rows rows = ReadRows(L"tiers.txt");
   const bool haveFile = !rows.empty() && !rows[0].empty();
   if (haveFile && (rows[0][0] == ver || ver == kFallbackVersion)) {
-    kept = std::make_shared<const TierMap>(TiersFrom(rows));
+    kept = std::make_shared<const core::TierMap>(core::TiersFrom(rows));
     keptVer = ver;
     return kept;
   }
 
   auto skinsF = std::async(std::launch::async, [&] { return http.Send(L"GET", L"valorant-api.com", L"/v1/weapons/skins"); });
-  std::unordered_map<std::wstring, std::wstring> colors;  // content tier uuid -> color
-  if (JsonArray tiers = Arr(Parse(http.Send(L"GET", L"valorant-api.com", L"/v1/contenttiers").body), L"data")) {
-    for (const auto& v : tiers) {
-      if (v.ValueType() != JsonValueType::Object) continue;
-      const std::wstring hex = Str(v.GetObject(), L"highlightColor").substr(0, 6);  // RRGGBBAA
-      if (hex.size() == 6 && std::all_of(hex.begin(), hex.end(), [](wchar_t ch) { return std::iswxdigit(ch) != 0; }))
-        colors[Str(v.GetObject(), L"uuid")] = L"#" + Lower(hex);
-    }
-  }
-  TierMap m;
-  if (JsonArray skins = Arr(Parse(skinsF.get().body), L"data")) {
-    for (const auto& v : skins) {
-      if (v.ValueType() != JsonValueType::Object) continue;
-      JsonObject skin = v.GetObject();
-      auto c = colors.find(Str(skin, L"contentTierUuid"));
-      if (c == colors.end()) continue;
-      if (JsonArray levels = Arr(skin, L"levels"))
-        for (const auto& l : levels)
-          if (l.ValueType() == JsonValueType::Object) m[Lower(Str(l.GetObject(), L"uuid"))] = c->second;
-    }
-  }
+  const auto colors = core::TierColors(http.Send(L"GET", L"valorant-api.com", L"/v1/contenttiers").body);
+  core::TierMap m = core::LevelTiers(skinsF.get().body, colors);
   if (m.empty()) {  // couldn't fetch: an older list beats none, and the next load tries again
-    return std::make_shared<const TierMap>(haveFile ? TiersFrom(rows) : TierMap{});
+    return std::make_shared<const core::TierMap>(haveFile ? core::TiersFrom(rows) : core::TierMap{});
   }
   Rows out{{ver}};
   for (const auto& [level, color] : m) out.push_back({level, color});
   WriteRows(L"tiers.txt", out);
-  kept = std::make_shared<const TierMap>(std::move(m));
+  kept = std::make_shared<const core::TierMap>(std::move(m));
   keptVer = ver;
   return kept;
 }
 
 // valorant-api.com language for skin names, from the top of the user's preferred languages in
 // Windows Settings (not the display language: that can be English with Chinese preferred).
-// valorant-api.com serves only these; anything else gets English. Call on a WinRT-initialized thread.
+// Call on a WinRT-initialized thread.
 std::wstring SkinLanguage() {
   std::wstring loc;  // BCP-47, e.g. zh-Hant-TW
   try {
@@ -484,14 +204,7 @@ std::wstring SkinLanguage() {
     if (langs.Size() > 0) loc = langs.GetAt(0);
   } catch (...) {
   }
-  const std::wstring lang = loc.substr(0, loc.find(L'-'));
-  if (lang == L"zh")
-    return loc == L"zh-CN" || loc == L"zh-SG" || loc.find(L"Hans") != std::wstring::npos ? L"zh-CN" : L"zh-TW";
-  if (lang == L"es") return loc == L"es-ES" ? L"es-ES" : L"es-MX";
-  for (const wchar_t* s : {L"ar-AE", L"de-DE", L"fr-FR", L"id-ID", L"it-IT", L"ja-JP", L"ko-KR",
-                           L"pl-PL", L"pt-BR", L"ru-RU", L"th-TH", L"tr-TR", L"vi-VN"})
-    if (lang == std::wstring(s, 2)) return s;
-  return L"en-US";
+  return core::SkinLanguageFor(loc);
 }
 
 // One account's store, or why it couldn't be had.
@@ -505,9 +218,7 @@ struct Result {
 
 Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
   const std::wstring relogin = L"Couldn't read the sign-in data.";
-  size_t d1 = access.find(L'.'), d2 = access.find(L'.', d1 + 1);
-  if (d1 == std::wstring::npos || d2 == std::wstring::npos) return {relogin};
-  const std::wstring puuid = Str(Parse(B64UrlDecode(Utf8(access.substr(d1 + 1, d2 - d1 - 1)))), L"sub");
+  const std::wstring puuid = core::PuuidOf(access);
   if (puuid.empty()) return {relogin};
 
   Http http;
@@ -518,54 +229,35 @@ Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
   });
   auto geoF = std::async(std::launch::async, [&] {
     return http.Send(L"PUT", L"riot-geo.pas.si.riotgames.com", L"/pas/v1/product/valorant", auth,
-                     "{\"id_token\":\"" + Utf8(idToken) + "\"}");
+                     "{\"id_token\":\"" + core::Utf8(idToken) + "\"}");
   });
   auto verF = std::async(std::launch::async,
                          [&] { return http.Send(L"GET", L"valorant-api.com", L"/v1/version"); });
-  const std::wstring ent = Str(Parse(entF.get().body), L"entitlements_token");
-  std::wstring region = Str(Obj(Parse(geoF.get().body), L"affinities"), L"live");
-  std::wstring ver = Str(Obj(Parse(verF.get().body), L"data"), L"riotClientVersion");
+  const std::wstring ent = core::Str(core::Parse(entF.get().body), L"entitlements_token");
+  const std::wstring region = core::Str(core::Obj(core::Parse(geoF.get().body), L"affinities"), L"live");
+  std::wstring ver = core::Str(core::Obj(core::Parse(verF.get().body), L"data"), L"riotClientVersion");
   if (ent.empty()) return {relogin};
-  if (region.empty()) region = L"ap";
   if (ver.empty()) ver = kFallbackVersion;
-  const std::wstring shard = (region == L"latam" || region == L"br") ? L"na" : region;
 
   const std::wstring pd = auth + L"X-Riot-Entitlements-JWT: " + ent +
                           L"\r\nX-Riot-ClientPlatform: " + kClientPlatform +
                           L"\r\nX-Riot-ClientVersion: " + ver + L"\r\n";
-  const std::wstring pdHost = L"pd." + shard + L".a.pvp.net";
+  const std::wstring pdHost = L"pd." + core::ShardOf(region) + L".a.pvp.net";
   // Riot ID for the page header, alongside the store call.
   auto nameF = std::async(std::launch::async, [&] {
-    return http.Send(L"PUT", pdHost, L"/name-service/v2/players", pd, "[\"" + Utf8(puuid) + "\"]");
+    return http.Send(L"PUT", pdHost, L"/name-service/v2/players", pd, "[\"" + core::Utf8(puuid) + "\"]");
   });
   // Rarity colors (usually from tiers.txt) alongside too.
   auto tiersF = std::async(std::launch::async, [&] { return Tiers(http, ver); });
   Resp store = http.Send(L"POST", pdHost, L"/store/v3/storefront/" + puuid, pd, "{}");
-  const JsonObject front = Parse(store.body);
-  JsonArray offers = Arr(Obj(front, L"SkinsPanelLayout"), L"SingleItemStoreOffers");
-  if (store.status != 200 || !offers) return {L"The store isn't available right now. Try again later."};
+  core::Storefront front;
+  if (store.status != 200 || !core::ParseStorefront(store.body, front))
+    return {L"The store isn't available right now. Try again later."};
 
   Result r;
-  for (const auto& v : offers)
-    if (v.ValueType() == JsonValueType::Object) r.items.push_back(OfferItem(v.GetObject()));
-  // The night market, when one is on: its offers wrap a regular one with the discount.
-  const JsonObject bonus = Obj(front, L"BonusStore");
-  if (JsonArray deals = Arr(bonus, L"BonusStoreOffers")) {
-    for (const auto& v : deals) {
-      if (v.ValueType() != JsonValueType::Object) continue;
-      JsonObject o = v.GetObject();
-      NightOffer n;
-      static_cast<Item&>(n) = OfferItem(Obj(o, L"Offer"));
-      n.base = n.vp;
-      n.vp = Vp(Obj(o, L"DiscountCosts"));
-      n.off = (int)std::lround(Num(o, L"DiscountPercent"));
-      n.id = Str(o, L"BonusOfferID");
-      if (n.id.empty()) n.id = n.uuid;
-      r.night.push_back(std::move(n));
-    }
-  }
-  if (!r.night.empty())
-    r.nightEnd = std::time(nullptr) + (std::time_t)Num(bonus, L"BonusStoreRemainingDurationInSeconds");
+  r.items = std::move(front.items);
+  r.night = std::move(front.night);
+  if (!r.night.empty()) r.nightEnd = std::time(nullptr) + (std::time_t)front.nightLeft;
 
   // Names and pictures: one small lookup per skin, all at once.
   std::vector<Item*> all;
@@ -580,20 +272,20 @@ Result FetchStore(const std::wstring& access, const std::wstring& idToken) {
   }
   const auto tiers = tiersF.get();
   for (size_t i = 0; i < all.size(); ++i) {
-    JsonObject data = Obj(Parse(skins[i].get().body), L"data");
-    all[i]->name = Str(data, L"displayName");
-    all[i]->icon = Str(data, L"displayIcon");
+    JsonObject data = core::Obj(core::Parse(skins[i].get().body), L"data");
+    all[i]->name = core::Str(data, L"displayName");
+    all[i]->icon = core::Str(data, L"displayIcon");
     if (all[i]->name.empty()) all[i]->name = L"Unknown skin";
-    auto t = tiers->find(Lower(all[i]->uuid));
+    auto t = tiers->find(core::Lower(all[i]->uuid));
     if (t != tiers->end()) all[i]->tier = t->second;
   }
 
   r.puuid = puuid;
-  JsonArray names = ParseArr(nameF.get().body);
+  JsonArray names = core::ParseArr(nameF.get().body);
   if (names && names.Size() > 0 && names.GetAt(0).ValueType() == JsonValueType::Object) {
     JsonObject me = names.GetAt(0).GetObject();
-    r.name = Str(me, L"GameName");
-    r.tag = Str(me, L"TagLine");
+    r.name = core::Str(me, L"GameName");
+    r.tag = core::Str(me, L"TagLine");
   }
   return r;
 }
@@ -625,8 +317,10 @@ std::vector<std::unique_ptr<Account>> g_accounts;  // in display order
 Account* g_signingIn = nullptr;  // whose sign-in page is on screen
 bool g_loginOpening = false;     // a sign-in page is being created to go on screen
 bool g_settled = false;          // every account has had its first answer
-bool g_showingLoading = false;
-unsigned g_pageSeq = 0;  // id of the page on screen; its height report must carry it
+bool g_pageLoaded = false;       // the store page has loaded: nothing may navigate it away
+bool g_pageReady = false;        // the store page said "ready": it takes messages
+bool g_showingLoading = true;    // the page is on its loading screen (where it opens)
+unsigned g_pageSeq = 0;  // id of what the page shows; its height report must carry it
 
 // Run straight from inside a zip, Explorer copies the exe to a temp folder that gets cleaned up.
 bool InTempDir() {
@@ -703,22 +397,7 @@ bool Revealed(const Account& a, const NightOffer& n) { return g_revealed.count(a
 
 // Forgets `puuid`'s turned cards that aren't in `night`: those of a market that has ended.
 void PruneRevealed(const std::wstring& puuid, const std::vector<NightOffer>& night) {
-  if (puuid.empty()) return;
-  const std::wstring prefix = puuid + L"\t";
-  bool changed = false;
-  for (auto it = g_revealed.begin(); it != g_revealed.end();) {
-    const std::wstring& k = *it;
-    const bool stale = k.rfind(prefix, 0) == 0 &&
-                       std::none_of(night.begin(), night.end(),
-                                    [&](const NightOffer& n) { return k.compare(prefix.size(), std::wstring::npos, n.id) == 0; });
-    if (stale) {
-      it = g_revealed.erase(it);
-      changed = true;
-    } else {
-      ++it;
-    }
-  }
-  if (changed) SaveRevealed();
+  if (core::Prune(g_revealed, puuid, night)) SaveRevealed();
 }
 
 Account* Find(const std::wstring& profile) {
@@ -764,6 +443,15 @@ void Defer(std::function<void()> f) {
   if (!PostMessageW(g_hwnd, WM_APP_RUN, 0, reinterpret_cast<LPARAM>(p))) delete p;
 }
 
+// Shows `msg` (a literal) and quits, once the WebView2 callback that found the problem has
+// returned: a dialog opened inside one can hang.
+void FailLater(const wchar_t* msg) {
+  Defer([msg] {
+    Fatal(msg);
+    PostQuitMessage(1);
+  });
+}
+
 std::wstring TakeStr(LPWSTR raw) {
   std::wstring s = raw ? raw : L"";
   CoTaskMemFree(raw);
@@ -795,6 +483,37 @@ void FitClient(int cssW, int cssH) {
   SetWindowPos(g_hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+// Right-click opens a menu only in text fields (to paste into Riot's login form).
+HRESULT OnContextMenu(ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* e) {
+  ComPtr<ICoreWebView2ContextMenuTarget> target;
+  BOOL editable = FALSE;
+  if (SUCCEEDED(e->get_ContextMenuTarget(&target))) target->get_IsEditable(&editable);
+  if (!editable) e->put_Handled(TRUE);
+  return S_OK;
+}
+
+// Browser behavior off, on the store page and the sign-in pages alike: no DevTools, no browser
+// shortcuts (F5, Ctrl+P, Ctrl+F...; editing keys still work), no zoom, swipe navigation or status
+// bar, and the context menu only in text fields.
+void LockDown(ICoreWebView2* wv) {
+  ComPtr<ICoreWebView2Settings> s;
+  if (SUCCEEDED(wv->get_Settings(&s))) {
+    s->put_AreDevToolsEnabled(FALSE);
+    s->put_IsStatusBarEnabled(FALSE);
+    s->put_IsZoomControlEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings3> s3;
+    if (SUCCEEDED(s.As(&s3))) s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings5> s5;
+    if (SUCCEEDED(s.As(&s5))) s5->put_IsPinchZoomEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings6> s6;
+    if (SUCCEEDED(s.As(&s6))) s6->put_IsSwipeNavigationEnabled(FALSE);
+  }
+  ComPtr<ICoreWebView2_11> v11;
+  EventRegistrationToken t;
+  if (SUCCEEDED(ComPtr<ICoreWebView2>(wv).As(&v11)))
+    v11->add_ContextMenuRequested(Callback<ICoreWebView2ContextMenuRequestedEventHandler>(OnContextMenu).Get(), &t);
+}
+
 // Makes a hidden WebView filling the main window, in `profile` ("" = the default profile).
 // `done` gets nullptr if that fails.
 void CreateController(const std::wstring& profile, std::function<void(ICoreWebView2Controller*)> done) {
@@ -809,8 +528,10 @@ void CreateController(const std::wstring& profile, std::function<void(ICoreWebVi
         GetClientRect(g_hwnd, &rc);
         c->put_Bounds(rc);
         c->put_IsVisible(FALSE);
-        ComPtr<ICoreWebView2Controller2> c2;
+        ComPtr<ICoreWebView2Controller2> c2;  // kBg, so nothing white shows before the page
         if (SUCCEEDED(c.As(&c2))) c2->put_DefaultBackgroundColor({255, 14, 16, 20});
+        ComPtr<ICoreWebView2Controller4> c4;  // a file dropped on a page would open in its place
+        if (SUCCEEDED(c.As(&c4))) c4->put_AllowExternalDrop(FALSE);
         done(raw);
         return S_OK;
       });
@@ -934,15 +655,11 @@ void ApplyResult(const std::wstring& profile, Result r) {
 // Riot hands the tokens back in the redirect URL's fragment; take them from there (no cookie
 // re-auth, so no Cloudflare TLS games). True when this URL was the redirect.
 bool TakeTokens(Account& a, const std::wstring& url) {
-  if (!a.awaiting || url.rfind(kRedirect, 0) != 0) return false;
-  size_t cut = url.find(L'#');
-  if (cut == std::wstring::npos) cut = url.find(L'?');
-  if (cut == std::wstring::npos) return false;
-  const std::wstring frag = url.substr(cut + 1);
-  std::wstring access = Param(frag, L"access_token"), idToken = Param(frag, L"id_token");
-  if (access.empty()) return false;
+  if (!a.awaiting) return false;
+  core::Tokens t = core::TokensFrom(url, kRedirect);
+  if (t.access.empty()) return false;
   a.awaiting = false;
-  Defer([profile = a.profile, seq = a.authSeq, access = std::move(access), idToken = std::move(idToken)] {
+  Defer([profile = a.profile, seq = a.authSeq, access = std::move(t.access), idToken = std::move(t.id)] {
     Account* acc = Live(profile, seq);
     if (!acc) return;
     CloseAuth(*acc);
@@ -1067,6 +784,7 @@ void StartAuth(Account& acc, bool show) {
       return;
     }
     a->auth = c;
+    LockDown(wv.Get());
     WatchAuth(c.Get(), wv.Get(), profile, seq);
     if (show) ShowLogin(*a);
     wv->Navigate(kAuthorizeUrl);
@@ -1094,107 +812,47 @@ void AddAccount() {
   StartAuth(*g_accounts.back(), true);
 }
 
-// "Ends in 4d 12h", "Ends in 5h 20m" or "Ends in 20m".
-std::wstring EndsIn(std::time_t end) {
-  const long long s = std::max<long long>(end - std::time(nullptr), 60);
-  const long long d = s / 86400, h = s % 86400 / 3600, m = s % 3600 / 60;
-  if (d > 0) return L"Ends in " + std::to_wstring(d) + L"d " + std::to_wstring(h) + L"h";
-  if (h > 0) return L"Ends in " + std::to_wstring(h) + L"h " + std::to_wstring(m) + L"m";
-  return L"Ends in " + std::to_wstring(m) + L"m";
+// ---------- the store page (src/ui.html; messages in docs/PLAN.md, App shell) ----------
+void Post(const std::wstring& json) {  if (g_view) g_view->PostWebMessageAsJson(json.c_str());
 }
 
-// The account's night market, if one is on: each card face down until it's clicked once.
-std::wstring NightMarket(const Account& a) {
-  if (a.night.empty() || a.nightEnd <= std::time(nullptr)) return L"";
-  std::wstring cards;
-  for (const NightOffer& n : a.night) {
-    std::wstring was;
-    if (n.base > n.vp && n.vp >= 0) {
-      was = L"<div class=\"was\"><s>" + Commas(n.base) + L"</s>" +
-            (n.off > 0 ? L"<span class=\"off\">-" + std::to_wstring(n.off) + L"%</span>" : L"") + L"</div>";
-    }
-    cards += L"<div class=\"flip" + std::wstring(Revealed(a, n) ? L" open" : L"") + L"\" data-id=\"" + Esc(n.id) +
-             L"\"" + (n.tier.empty() ? L"" : L" style=\"--tier:" + n.tier + L"\"") +
-             L"><div class=\"face back\">REVEAL</div><div class=\"face front card\">" + CardInside(n, was) +
-             L"</div></div>";
-  }
-  return L"<div class=\"nm\"><div class=\"nm-head\"><span class=\"nm-title\">NIGHT MARKET</span>"
-         L"<span class=\"nm-ends\">" + EndsIn(a.nightEnd) + L"</span></div><div class=\"grid\">" + cards +
-         L"</div></div>";
-}
-
-// One section per account: its daily store in a row of four cards, then its night market.
+// What the store page shows: every listed account with its state, daily store and night market.
 // `seq` tags the page's height report.
-std::wstring AccountsPage(const std::vector<Account*>& shown, unsigned seq) {
-  std::wstring body;
-  for (const Account* a : shown) {
-    const std::wstring p = Esc(a->profile);
-    const std::wstring who =
-        a->name.empty() ? L"Riot account"
-                        : Esc(a->name) + (a->tag.empty() ? L"" : L"<span class=\"tag\">#" + Esc(a->tag) + L"</span>");
-    body += L"<section><div class=\"head\"><div class=\"who\">" + who +
-            L"</div><button class=\"link\" data-msg=\"remove:" + p +
-            L"\" data-confirm=\"Click again to remove\">Remove</button></div>";
-    switch (a->state) {
-      case State::Ready:
-        body += Cards(a->items) + NightMarket(*a);
-        break;
-      case State::Loading:
-        body += L"<p>Loading...</p>";
-        break;
-      case State::SignedOut:
-        body += L"<p>Signed out.<button data-msg=\"signin:" + p + L"\">Sign in</button></p>";
-        break;
-      case State::Failed:
-        body += L"<p>" + Esc(a->error) + L"<button data-msg=\"retry:" + p + L"\">Retry</button></p>";
-        break;
+std::wstring StoreJson(const std::vector<Account*>& shown, unsigned seq) {
+  static const wchar_t* const kStates[] = {L"loading", L"ready", L"signedout", L"failed"};  // as State
+  const std::time_t now = std::time(nullptr);
+  std::wstring j = L"{\"type\":\"accounts\",\"seq\":" + std::to_wstring(seq) + L",\"accounts\":[";
+  for (size_t i = 0; i < shown.size(); ++i) {
+    const Account& a = *shown[i];
+    j += std::wstring(i ? L"," : L"") + L"{\"profile\":" + core::JsonStr(a.profile) + L",\"name\":" +
+         core::JsonStr(a.name) + L",\"tag\":" + core::JsonStr(a.tag) + L",\"state\":\"" + kStates[(int)a.state] +
+         L"\",\"error\":" + core::JsonStr(a.error) + L",\"items\":[";
+    for (size_t k = 0; k < a.items.size(); ++k) j += (k ? L"," : L"") + core::ItemJson(a.items[k]);
+    j += L"],\"night\":";
+    if (!a.night.empty() && a.nightEnd > now) {
+      j += L"{\"left\":" + std::to_wstring(a.nightEnd - now) + L",\"cards\":[";
+      for (size_t k = 0; k < a.night.size(); ++k)
+        j += (k ? L"," : L"") + core::NightJson(a.night[k], Revealed(a, a.night[k]));
+      j += L"]}";
+    } else {
+      j += L"null";
     }
-    body += L"</section>";
+    j += L"}";
   }
-  body += L"<button class=\"add\" data-msg=\"add\">+ Add account</button>";
-  // A face-down card turns over and says so; buttons speak through data-msg; Remove asks for a
-  // second click. Card images have a fixed CSS height, so the layout is final here: report it for
-  // FitClient.
-  body += LR"JS(<script>
-document.onclick = e => {
-  const f = e.target.closest('.flip:not(.open)');
-  if (f) {
-    f.classList.add('open');
-    chrome.webview.postMessage('reveal:' + f.dataset.id);
-    return;
-  }
-  const b = e.target.closest('button[data-msg]');
-  if (!b) return;
-  if (b.dataset.confirm && !b.classList.contains('armed')) {
-    const text = b.textContent;
-    b.classList.add('armed');
-    b.textContent = b.dataset.confirm;
-    setTimeout(() => { b.classList.remove('armed'); b.textContent = text; }, 3000);
-    return;
-  }
-  chrome.webview.postMessage(b.dataset.msg);
-};
-chrome.webview.postMessage('h:)JS" +
-          std::to_wstring(seq) + LR"JS(:' + Math.ceil(document.body.getBoundingClientRect().height));
-</script>)JS";
-  return Page(body);
-}
-
-void ShowPage(const std::wstring& html, bool loading) {
-  g_showingLoading = loading;
-  g_view->NavigateToString(html.c_str());
+  return j + L"]}";
 }
 
 void ShowLoading() {
   if (g_showingLoading) return;
-  ++g_pageSeq;  // a late report from the page it replaces no longer counts
+  g_showingLoading = true;
+  ++g_pageSeq;  // a late height report from what it replaces no longer counts
   FitClient(kLoadW, kLoadH);
-  ShowPage(LoadingPage(), true);
+  Post(L"{\"type\":\"loading\"}");
 }
 
 // Brings the store page up to date with the accounts. Waits while a sign-in page is on screen.
 void Render() {
-  if (!g_view || g_signingIn) return;
+  if (!g_pageReady || g_signingIn) return;
   std::vector<Account*> shown;
   bool anyLoading = false, allLoading = true, allSignedOut = true;
   for (const auto& a : g_accounts) {
@@ -1224,78 +882,121 @@ void Render() {
     return;
   }
   FitClient(kPageW, 0);
-  ShowPage(AccountsPage(shown, ++g_pageSeq), false);
+  g_showingLoading = false;
+  Post(StoreJson(shown, ++g_pageSeq));
 }
 
-// Messages from the store page: "h:<page seq>:<height>" once per page, "reveal:<BonusOfferID>"
-// when a night market card is turned over, and its buttons' data-msg.
-// Only this WebView has the handler; the sign-in pages can't talk to the app.
-HRESULT OnPageMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* e) {
-  LPWSTR raw = nullptr;
-  e->TryGetWebMessageAsString(&raw);
-  const std::wstring m = TakeStr(raw);
-  if (m.rfind(L"h:", 0) == 0) {
-    wchar_t* end = nullptr;
-    const unsigned long seq = std::wcstoul(m.c_str() + 2, &end, 10);
-    if (!g_signingIn && seq == g_pageSeq && *end == L':') FitClient(0, _wtoi(end + 1));
-    return S_OK;
-  }
-  Defer([m] {
-    if (m == L"add") {
-      AddAccount();
-      return;
-    }
-    if (m.rfind(L"reveal:", 0) == 0) {  // the page has already turned the card: just remember it
-      const std::wstring id = m.substr(7);
-      for (const auto& a : g_accounts) {
-        for (const NightOffer& n : a->night) {
-          if (n.id == id && !a->puuid.empty()) {
-            g_revealed.insert(a->puuid + L"\t" + id);
-            SaveRevealed();
-            return;
-          }
+// A message from the store page: a verb, then its fields.
+void Handle(const std::vector<std::wstring>& f) {
+  const std::wstring& verb = f[0];
+  const std::wstring arg = f.size() > 1 ? f[1] : L"";  if (verb == L"ready") {
+    g_pageReady = true;
+    Render();
+  } else if (verb == L"height") {
+    if (!g_signingIn && f.size() > 2 && arg == std::to_wstring(g_pageSeq)) FitClient(0, _wtoi(f[2].c_str()));
+  } else if (verb == L"add") {
+    AddAccount();
+  } else if (verb == L"reveal") {  // the page has already turned the card: just remember it
+    for (const auto& a : g_accounts) {
+      for (const NightOffer& n : a->night) {
+        if (n.id == arg && !a->puuid.empty()) {
+          g_revealed.insert(a->puuid + L"\t" + arg);
+          SaveRevealed();
+          return;
         }
       }
-      return;
     }
-    const size_t colon = m.find(L':');
-    if (colon == std::wstring::npos) return;
-    Account* a = Find(m.substr(colon + 1));
+  } else if (verb == L"signin" || verb == L"retry" || verb == L"remove") {
+    Account* a = Find(arg);
     if (!a || !a->saved || g_signingIn) return;
-    const std::wstring verb = m.substr(0, colon);
     if (verb == L"signin") {
       SignIn(*a);
     } else if (verb == L"retry") {
       StartAuth(*a, false);
       Render();
-    } else if (verb == L"remove") {
+    } else {
       RemoveAccount(*a);
     }
-  });
+  }
+}
+
+// Only the store page has this handler; the sign-in pages can't talk to the app.
+HRESULT OnPageMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* e) {
+  LPWSTR raw = nullptr;
+  if (FAILED(e->TryGetWebMessageAsString(&raw))) return S_OK;
+  Defer([f = core::Split(TakeStr(raw), L'\n')] { Handle(f); });
   return S_OK;
+}
+
+std::wstring LoadUi() {
+  HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(kUiResource), RT_RCDATA);
+  HGLOBAL mem = res ? LoadResource(nullptr, res) : nullptr;
+  const char* p = mem ? static_cast<const char*>(LockResource(mem)) : nullptr;
+  if (!p) return {};
+  std::string page(p, SizeofResource(nullptr, res));
+  if (page.starts_with("\xEF\xBB\xBF")) page.erase(0, 3);
+  return core::Wide(page);
+}
+
+// Shows the page, which opens on its loading screen and says "ready" when it takes messages.
+void LoadPage() {
+  if (!g_view) return;
+  g_pageLoaded = g_pageReady = false;
+  g_showingLoading = true;
+  g_view->NavigateToString(LoadUi().c_str());
+}
+
+void OnStoreView(ICoreWebView2Controller* c) {
+  if (c) c->get_CoreWebView2(&g_view);
+  if (!g_view) {
+    FailLater(L"WebView2 failed to start.");
+    return;
+  }
+  g_viewCtl = c;
+  g_viewCtl->put_IsVisible(TRUE);
+  LockDown(g_view.Get());
+  EventRegistrationToken t;
+  g_view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(OnPageMessage).Get(), &t);
+  // Once the page is up nothing may replace it.
+  g_view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+                                     [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* e) {
+                                       if (g_pageLoaded) e->put_Cancel(TRUE);
+                                       return S_OK;
+                                     }).Get(),
+                                 &t);
+  g_view->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                      [](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) {
+                                        g_pageLoaded = true;
+                                        return S_OK;
+                                      }).Get(),
+                                  &t);
+  g_view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                                     [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* e) {
+                                       e->put_Handled(TRUE);
+                                       return S_OK;
+                                     }).Get(),
+                                 &t);
+  // If the page's process dies, load it again; the accounts are all here.
+  g_view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* e) {
+                                  COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+                                  if (SUCCEEDED(e->get_ProcessFailedKind(&kind)) &&
+                                      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
+                                    Defer(LoadPage);
+                                  return S_OK;
+                                }).Get(),
+                            &t);
+  LoadPage();
 }
 
 HRESULT OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
   if (SUCCEEDED(hr) && env) ComPtr<ICoreWebView2Environment>(env).As(&g_env);
   if (!g_env) {  // missing, or too old for profiles
-    Fatal(kNeedRuntime);
-    PostQuitMessage(1);
+    FailLater(kNeedRuntime);
     return S_OK;
   }
   for (const auto& a : g_accounts) StartAuth(*a, false);
-  CreateController(kViewProfile, [](ICoreWebView2Controller* c) {
-    if (c) c->get_CoreWebView2(&g_view);
-    if (!g_view) {
-      Fatal(L"WebView2 failed to start.");
-      PostQuitMessage(1);
-      return;
-    }
-    g_viewCtl = c;
-    g_viewCtl->put_IsVisible(TRUE);
-    EventRegistrationToken t;
-    g_view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(OnPageMessage).Get(), &t);
-    Render();
-  });
+  CreateController(kViewProfile, OnStoreView);
   return S_OK;
 }
 

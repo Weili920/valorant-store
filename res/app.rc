@@ -1,2 +1,34 @@
+#pragma code_page(65001)
+#include <winver.h>
+#include "../src/version.h"
+
 // Icon ID 1: the first icon group is what Explorer shows for the exe; main.cpp loads it for the window.
+// Made by tools\make-icon.ps1.
 1 ICON "app.ico"
+
+// The whole page, UTF-8; main.cpp (kUiResource) shows it with NavigateToString (2 MB at most).
+2 RCDATA "../src/ui.html"
+
+// FileDescription is the name Task Manager shows: the window title, main.cpp's kAppName.
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION APP_VERSION_NUM
+PRODUCTVERSION APP_VERSION_NUM
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Valorant Daily Store"
+      VALUE "FileVersion", APP_VERSION
+      VALUE "ProductName", "Valorant Daily Store"
+      VALUE "ProductVersion", APP_VERSION
+      VALUE "OriginalFilename", "valorant-store.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
