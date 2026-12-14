@@ -5,4 +5,4 @@
 - 資料放 exe 旁的 `data` 資料夾（故意做成可攜：刪掉資料夾就清乾淨，README 有寫）。舊版放 `%LOCALAPPDATA%\ValorantStore`，第一次執行時 `PrepareDataDir` 會搬過來
 - 圖示用 `tools/make_icon.py` 產生；`res/app.rc` 沒有版本資訊，版號只在 tag
 - Release 檔是 `out\ValorantStore.zip`（`build.ps1` 一起產生，解開是一個 `ValorantStore` 資料夾），不是 exe
-- 造型名稱的語言跟 Windows 慣用語言（`SkinLanguage`）：valorant-api.com 有的語言才用，其他用英文
+- 介面語言：英文。造型名稱的語言則跟 Windows 慣用語言（`SkinLanguage`）：valorant-api.com 有的語言才用，其他用英文
