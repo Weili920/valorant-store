@@ -4,8 +4,7 @@
 
 和上層「桌面程式」不同的地方：
 - 資料放 exe 旁的 `data` 資料夾（故意做成可攜：刪掉資料夾就清乾淨，README 有寫）。舊版放 `%LOCALAPPDATA%\ValorantStore`，第一次執行時 `PrepareDataDir` 會搬過來
-- Release 檔是 `out\ValorantStore.zip`（`build.ps1` 一起產生，解開是一個 `ValorantStore` 資料夾），不是 exe
-- 目前的 `v1.3` 是三段規則訂下前發的；下一版是 `v1.4.0`（`src/version.h` 已經是 1.4.0，發版時把 PLAN.md 的 `v1.4 (unreleased)` 換成日期）
+- Release 檔是 `out\ValorantStore.zip`（`build.ps1` 一起產生，解開是一個 `ValorantStore` 資料夾），不是 exe。說明的「從舊版更新」寫：換掉 exe、留著 `data` 資料夾
 
 ## 結構
 - `src/main.cpp`：登入（每個帳號一個 WebView2 profile，從 Riot 轉址的網址拿 token）、WinHTTP 請求、帳號和資料檔、視窗
@@ -20,7 +19,7 @@
 - `res/app.ico`：紅底白色購物袋，`tools/make-icon.ps1` 產生
 
 ## 建置與驗證
-- 建置 → `out\valorant-store.exe`（約 430 KB）和 `out\ValorantStore.zip`
+- 建置 → `out\valorant-store.exe`（約 420 KB）和 `out\ValorantStore.zip`
 - 測試：`node tests/ui.test.js`、`build.ps1 -Test`
 - headless 截圖：沒有 `chrome.webview` 時頁面用 `fakeHost` 的假帳號（夜市、Signed out、錯誤三種狀態都有）
 - 實際 exe：從 `out\` 跑會用 `out\data` 裡真的帳號。要空的資料就把 exe 複製到 `out\` 底下另一個資料夾，測完刪掉；不能放在 TEMP 底下（包括 scratchpad），`InTempDir()` 會當成從 zip 直接執行而拒絕

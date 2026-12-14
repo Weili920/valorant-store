@@ -33,7 +33,7 @@ A small Windows app that shows the VALORANT daily store, and the night market wh
 - Run from inside the zip (Explorer extracts it to a temp folder), the app asks to unzip first. If it can't write `data`, it asks to move the folder somewhere writable.
 - Releases are `ValorantStore.zip`, holding one `ValorantStore` folder with `valorant-store.exe`.
 
-## v1.4 (unreleased)
+## v1.4 (2026-12-14)
 
 ### App shell
 - Browser behavior is off on the store page and the sign-in pages: no browser shortcuts (F5, Ctrl+R, Ctrl+P, Ctrl+F…; editing keys such as Ctrl+V still work), no DevTools, no page zoom or pinch zoom, no swipe navigation, no status bar, no file drops. Right-click opens a menu only in text fields (to paste into Riot's form).
