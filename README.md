@@ -1,8 +1,8 @@
 # valorant-store
 
-A tiny Windows app that shows your VALORANT daily store, and your night market when one is on. Log
-in on Riot's own login page, and today's four skins appear with their names, pictures, VP prices
-and rarity. Add more accounts and see all their stores on one page.
+A tiny Windows app that shows your VALORANT daily store, and your night market when one is on, for
+all your accounts on one page. Log in on Riot's own login page, and each account's four skins
+appear with their names, pictures, VP prices and rarity.
 
 - **One folder, nothing installed.** A ~420 KB exe, and everything it saves goes in a `data`
   folder next to it. Delete the folder and the app is completely gone. No runtime to download
@@ -11,8 +11,8 @@ and rarity. Add more accounts and see all their stores on one page.
 - **Nothing is sent anywhere except Riot.** The app talks to Riot's own servers and to the public
   [valorant-api.com](https://valorant-api.com) for skin names, pictures and rarities. There is no
   server behind this app.
-- The interface is in English. Skin names come in your first preferred language (Windows
-  Settings > Language), or English if valorant-api.com doesn't offer it.
+- **Skin names in your language.** The interface is in English; skin names come in your first
+  preferred language (Windows Settings > Language), or English if valorant-api.com doesn't offer it.
 
 ## Use
 
@@ -23,15 +23,9 @@ and rarity. Add more accounts and see all their stores on one page.
 3. For another account, click **+ Add account** and log in with it. Each account gets its own
    row of four skins, all on one page.
 
-- The small dot at a card's bottom right is the skin's rarity: blue Select, green Deluxe, pink
-  Premium, orange Exclusive, yellow Ultra.
-- **Night market:** while one is on, each account shows six cards face down under its daily
-  store. Hovering over a card shows its rarity color; click it to turn it over and see the skin,
-  its discount and price. Turned cards stay turned the next time you open the app, until that
-  night market ends.
-- **Remove** next to an account (click it twice) forgets the account and deletes its saved login.
-- If an account's login has expired, it shows **Sign in**; the others still load.
-- On a login page, press Esc to go back to the store page.
+While a night market is on, its six cards wait face down under each daily store: click one to
+turn it over. [docs/PLAN.md](docs/PLAN.md) describes every feature: the rarity dots, removing an
+account, what happens when a login expires, and the rest.
 
 Windows SmartScreen may warn about an unknown publisher the first time, because the exe isn't
 signed. Click "More info", then "Run anyway".
@@ -61,7 +55,9 @@ Windows 11 already has it.
    and keeps as `tiers.txt` in `data`. Night market cards you have turned over are listed in
    `revealed.txt` there.
 
-All requests go through WinHTTP. The whole app is one file: [`src/main.cpp`](src/main.cpp).
+All requests go through WinHTTP. The store page is [`src/ui.html`](src/ui.html), embedded in the
+exe; [`src/main.cpp`](src/main.cpp) signs in, makes the requests and tells the page what to show,
+and [`src/core.h`](src/core.h) reads what Riot and valorant-api.com send back.
 
 ## Build
 
@@ -76,7 +72,12 @@ The script downloads the WebView2 SDK from nuget.org into `third_party\` the fir
 builds `out\valorant-store.exe`, plus `out\ValorantStore.zip` (the exe in a `ValorantStore`
 folder) for Releases. Running the exe from `out\` keeps its data in `out\data`.
 
-The icon is `res/app.ico`. To redraw it, edit and run `py tools/make_icon.py` (needs Pillow).
+Tests: `node tests/ui.test.js` (the page) and
+`powershell -ExecutionPolicy Bypass -File build.ps1 -Test` (`src/core.h`). GitHub runs both on
+every push.
+
+The icon is `res/app.ico`. To redraw it, edit and run
+`powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1`.
 
 ## Disclaimer
 
